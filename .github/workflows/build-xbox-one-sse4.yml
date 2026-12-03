@@ -1,4 +1,4 @@
-name: Build CrowPS2 V6.4.1 Jaguar Hybrid (Xbox One SSE4)
+name: Build CrowPS2 V6.4.2 Jaguar Hybrid (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -84,8 +84,8 @@ jobs:
            	<Identity
           -	  Name="GamerDad.XBSX2ForGameVault"
           -	  Publisher="CN=GamerDad"
-          +	  Name="LocalTest.CrowPS2V641"
-          +	  Publisher="CN=CrowPS2-V641-LocalTest"
+          +	  Name="LocalTest.CrowPS2V642"
+          +	  Publisher="CN=CrowPS2-V642-LocalTest"
            	  Version="2.0.9.23" />
            
            	<Properties>
@@ -110,7 +110,7 @@ jobs:
            				<uap:Extension Category="windows.protocol">
            					<!-- its own link name, so it never competes with the original XBSX2 for "xbsx2:" -->
           -					<uap:Protocol Name="gamevault-xbsx2" />
-          +					<uap:Protocol Name="crowps2-v641" />
+          +					<uap:Protocol Name="crowps2-v642" />
            				</uap:Extension>
            			</Extensions>
            
@@ -1507,7 +1507,7 @@ jobs:
               change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
           # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
           change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.4.1"')
+          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.4.2"')
           import base64, io
           from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
           
@@ -2728,6 +2728,10 @@ jobs:
           # Select Clang only for the core static library. Do not pass a global PlatformToolset.
           project='pcsx2/pcsx2.vcxproj'
           change(project, '<PlatformToolset Condition="!$(Configuration.Contains(Clang))">$(DefaultPlatformToolset)</PlatformToolset>', '<PlatformToolset Condition="!$(Configuration.Contains(Clang))">ClangCL</PlatformToolset>')
+          # C++/WinRT uses throw/catch. The shared props disable compiler exception handling.
+          # Override only the Clang core after its imports; retain _HAS_EXCEPTIONS=0
+          # and the original MSVC/STL configuration across the hybrid libraries.
+          change(project, '<PrecompiledHeader>Use</PrecompiledHeader>', '<ExceptionHandling>Sync</ExceptionHandling>\n      <PrecompiledHeader>Use</PrecompiledHeader>')
           props='common/vsprops/common.props'
           flags='/clang:-march=nehalem /clang:-mno-avx /clang:-mno-avx2 /clang:-mno-fma /clang:-mno-bmi /clang:-mno-bmi2'
           if mode=='clang-jaguar': flags+=' /clang:-mtune=btver2'
@@ -2740,13 +2744,13 @@ jobs:
           change(release, '''And !$(Configuration.Contains(Clang))">/favor:''', '''And '$(PlatformToolset)'!='ClangCL'">/favor:''')
           # Verify the actual compiler and ISA in the real core translation units, not just the preflight.
           guard=Path('pcsx2/CrowJaguarBuildGuard.h')
-          guard.write_text('#pragma once\n#if !defined(__clang__) || !defined(_M_X64) || !defined(__SSE4_1__) || !defined(__SSE4_2__) || defined(__AVX__) || defined(__AVX2__) || defined(__FMA__) || defined(__BMI__) || defined(__BMI2__)\n#error CrowPS2 core requires clang-cl x64 SSE4 without AVX/FMA/BMI\n#endif\n',encoding='ascii')
+          guard.write_text('#pragma once\n#if !defined(__clang__) || !defined(_M_X64) || !defined(__SSE4_1__) || !defined(__SSE4_2__) || defined(__AVX__) || defined(__AVX2__) || defined(__FMA__) || defined(__BMI__) || defined(__BMI2__)\n#error CrowPS2 core requires clang-cl x64 SSE4 without AVX/FMA/BMI\n#endif\n#if defined(__cplusplus) && (!defined(__cpp_exceptions) || !defined(_CPPUNWIND))\n#error CrowPS2 Clang C++ core requires /EHsc for C++/WinRT\n#endif\n',encoding='ascii')
           change(project, '<ForcedIncludeFiles>PrecompiledHeader.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>', '<ForcedIncludeFiles>$(ProjectDir)CrowJaguarBuildGuard.h;PrecompiledHeader.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>')
           print('Hybrid core flags:',flags)
           print('All other projects retain MSVC Release. LTO disabled for this experimental build.')
           PYTHON
           git diff --check
-      - name: Verify Clang compiler and x64 SSE4 baseline
+      - name: Verify Clang compiler, SSE4 baseline and C++ exception handling
         if: inputs.compiler != 'msvc'
         shell: powershell
         env:
@@ -2769,15 +2773,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'clang-cl version check failed.' }
           $flags = @('/clang:-march=nehalem','/clang:-mno-avx','/clang:-mno-avx2','/clang:-mno-fma','/clang:-mno-bmi','/clang:-mno-bmi2')
           if ($env:CROW_COMPILER -eq 'clang-jaguar') { $flags += '/clang:-mtune=btver2' }
-          $probe = Join-Path $env:RUNNER_TEMP 'crow641-isa.c'
-          $obj = Join-Path $env:RUNNER_TEMP 'crow641-isa.obj'
+          $probe = Join-Path $env:RUNNER_TEMP 'crow642-isa.cpp'
+          $obj = Join-Path $env:RUNNER_TEMP 'crow642-isa.obj'
           @'
           #include "CrowJaguarBuildGuard.h"
-          int crow_probe(int a, int b) { return a + b; }
+          int crow_probe(int a, int b) {
+              try { if (a < 0) throw a; return a + b; }
+              catch (int e) { return e; }
+          }
           '@ | Set-Content -Encoding ascii $probe
-          & $clang '--target=x86_64-pc-windows-msvc' /nologo /c /O2 /clang:-Werror=unused-command-line-argument @flags "/I$env:GITHUB_WORKSPACE\pcsx2" "/Fo$obj" $probe
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $obj)) { throw 'Jaguar/SSE4 compile probe failed.' }
-          Write-Host 'Clang compiler and x64 SSE4/non-AVX probe passed.'
+          & $clang '--target=x86_64-pc-windows-msvc' /nologo /c /O2 /EHsc /std:c++20 /D_HAS_EXCEPTIONS=0 /clang:-Werror=unused-command-line-argument @flags "/I$env:GITHUB_WORKSPACE\pcsx2" "/Fo$obj" $probe
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $obj)) { throw 'Jaguar/SSE4/C++ exception compile probe failed.' }
+          Write-Host 'Clang compiler, x64 SSE4/non-AVX and C++ throw/catch probe passed.'
       - name: Cache UWP dependencies
         uses: actions/cache@v4
         with:
@@ -2810,7 +2817,7 @@ jobs:
               if (-not $env:CROW_LLVM_DIR) { throw 'Missing verified LLVM installation path.' }
               $toolArgs = @('/p:DefaultPlatformToolset=v143','/p:WholeProgramOptimization=false',"/p:LLVMInstallDir=$($env:CROW_LLVM_DIR.TrimEnd('\'))/")
           } elseif ($env:CROW_COMPILER -ne 'msvc') { throw 'Unknown compiler mode.' }
-          Write-Host "CrowPS2 V6.4.1: $env:CROW_COMPILER / Release / x64"
+          Write-Host "CrowPS2 V6.4.2: $env:CROW_COMPILER / Release / x64"
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' (@('PCSX2_qt.sln','/m','/v:m','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true',"/flp:logfile=$diag\restore-errors.txt;errorsonly") + $toolArgs)
           # Inspect evaluated toolsets before committing to a full compilation.
@@ -2825,14 +2832,14 @@ jobs:
               }
           }
           # Generate a new local signing certificate; never use the upstream developer's key.
-          $subject = 'CN=CrowPS2-V641-LocalTest'
+          $subject = 'CN=CrowPS2-V642-LocalTest'
           $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } | Sort-Object NotAfter -Descending | Select-Object -First 1
           if (-not $cert) {
               $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
           }
           $out = Join-Path $env:GITHUB_WORKSPACE 'SSE4-AppPackages'
           New-Item -ItemType Directory -Force $out | Out-Null
-          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V641-LocalTest.cer') | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V642-LocalTest.cer') | Out-Null
           $pw = [Guid]::NewGuid().ToString('N')
           $secure = ConvertTo-SecureString $pw -AsPlainText -Force
           $pfx = Join-Path $env:TEMP ('XBSX2-SSE4-' + [Guid]::NewGuid().ToString('N') + '.pfx')
@@ -2850,13 +2857,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.4.1-build-diagnostics-${{ github.run_id }}
+          name: CrowPS2-V6.4.2-build-diagnostics-${{ github.run_id }}
           path: CrowBuildDiagnostics/
           if-no-files-found: ignore
       - name: Upload matching executable and debugging symbols
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.4.1-debug-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
+          name: CrowPS2-V6.4.2-debug-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
           path: |
             build/lib-*/pcsx2-uwp*.exe
             build/lib-*/pcsx2-uwp*.pdb
@@ -2866,7 +2873,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.4.1-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
+          name: CrowPS2-V6.4.2-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
