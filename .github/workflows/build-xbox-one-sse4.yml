@@ -1,4 +1,4 @@
-name: Build Xbox One SSE4 disc test
+name: Build Xbox One SSE4 V3 startup test
 on:
   workflow_dispatch:
 permissions:
@@ -32,14 +32,14 @@ jobs:
            	<Identity
           -	  Name="GamerDad.XBSX2ForGameVault"
           -	  Publisher="CN=GamerDad"
-          +	  Name="LocalTest.XBSX2GameVaultSSE4"
-          +	  Publisher="CN=XBSX2-SSE4-LocalTest"
+          +	  Name="LocalTest.XBSX2GameVaultSSE4V3"
+          +	  Publisher="CN=XBSX2-SSE4-V3-LocalTest"
            	  Version="2.0.9.23" />
            
            	<Properties>
           -		<DisplayName>Game Vault · PS2 (XBSX2)</DisplayName>
           -		<PublisherDisplayName>Skitzelles</PublisherDisplayName>
-          +		<DisplayName>XBSX2 Game Vault SSE4 Test</DisplayName>
+          +		<DisplayName>XBSX2 Game Vault SSE4 V3</DisplayName>
           +		<PublisherDisplayName>Local Test Build</PublisherDisplayName>
            		<Logo>Assets\StoreLogo.png</Logo>
            	</Properties>
@@ -49,7 +49,7 @@ jobs:
            
            			<uap:VisualElements
           -			  DisplayName="Game Vault · PS2 (XBSX2)"
-          +			  DisplayName="XBSX2 Game Vault SSE4 Test"
+          +			  DisplayName="XBSX2 Game Vault SSE4 V3"
            			  Description="XBSX2 (PlayStation 2 emulator by SternXD, based on PCSX2) built for Game Vault: plays from any USB drive and from the console's disc drive"
            			  Square150x150Logo="Assets\Square150x150Logo.png"
            			  Square44x44Logo="Assets\Square44x44Logo.png"
@@ -58,7 +58,7 @@ jobs:
            				<uap:Extension Category="windows.protocol">
            					<!-- its own link name, so it never competes with the original XBSX2 for "xbsx2:" -->
           -					<uap:Protocol Name="gamevault-xbsx2" />
-          +					<uap:Protocol Name="gamevault-xbsx2-sse4test" />
+          +					<uap:Protocol Name="gamevault-xbsx2-sse4v3" />
            				</uap:Extension>
            			</Extensions>
            
@@ -82,6 +82,19 @@ jobs:
           PATCH
           git apply --check --ignore-whitespace sse4-test.patch
           git apply --ignore-whitespace sse4-test.patch
+      - name: Disable experimental startup file redirection (diagnostic)
+        shell: bash
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          p = Path('pcsx2-uwp/src/main.cpp')
+          data = p.read_bytes()
+          old = b'\tuwp_redirect_file_apis_startup();'
+          assert data.count(old) == 1, 'Startup call not found exactly once'
+          p.write_bytes(data.replace(old, b'\t// V3 diagnostic: skip file redirection startup.'))
+          PYTHON
+          git diff --check
+          git diff -- pcsx2-uwp/src/main.cpp
       - name: Cache UWP dependencies
         uses: actions/cache@v4
         with:
@@ -108,14 +121,14 @@ jobs:
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' @('PCSX2_qt.sln','/m','/v:m','/p:PlatformToolset=v143','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true')
           # Generate a new local signing certificate; never use the upstream developer's key.
-          $subject = 'CN=XBSX2-SSE4-LocalTest'
+          $subject = 'CN=XBSX2-SSE4-V3-LocalTest'
           $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } | Sort-Object NotAfter -Descending | Select-Object -First 1
           if (-not $cert) {
               $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
           }
           $out = Join-Path $env:GITHUB_WORKSPACE 'SSE4-AppPackages'
           New-Item -ItemType Directory -Force $out | Out-Null
-          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'XBSX2-SSE4-LocalTest.cer') | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'XBSX2-SSE4-V3-LocalTest.cer') | Out-Null
           $pw = [Guid]::NewGuid().ToString('N')
           $secure = ConvertTo-SecureString $pw -AsPlainText -Force
           $pfx = Join-Path $env:TEMP ('XBSX2-SSE4-' + [Guid]::NewGuid().ToString('N') + '.pfx')
@@ -131,7 +144,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: XBSX2-GameVault-SSE4-test
+          name: XBSX2-GameVault-SSE4-V3
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
