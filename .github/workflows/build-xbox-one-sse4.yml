@@ -1,0 +1,142 @@
+name: Build Xbox One SSE4 disc test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - name: Checkout exact Game Vault source revision
+        uses: actions/checkout@v4
+        with:
+          repository: skitzellez/XBSX2-GameVault
+          ref: 3720b70c98886e2732325d29e017652f056bac52
+          persist-credentials: false
+      - name: Set up Visual Studio MSBuild
+        uses: microsoft/setup-msbuild@v2
+        with:
+          vs-version: '[17.0,18.0)'
+          msbuild-architecture: x64
+      - name: Set up NuGet
+        uses: NuGet/setup-nuget@v2
+      - name: Apply experimental menu and identity patch
+        shell: bash
+        run: |
+          cat > sse4-test.patch <<'PATCH'
+          --- a/pcsx2-uwp/Package.appxmanifest
+          +++ b/pcsx2-uwp/Package.appxmanifest
+          @@ -6,13 +6,13 @@
+             IgnorableNamespaces="uap rescap">
+           
+           	<Identity
+          -	  Name="GamerDad.XBSX2ForGameVault"
+          -	  Publisher="CN=GamerDad"
+          +	  Name="LocalTest.XBSX2GameVaultSSE4"
+          +	  Publisher="CN=XBSX2-SSE4-LocalTest"
+           	  Version="2.0.9.23" />
+           
+           	<Properties>
+          -		<DisplayName>Game Vault · PS2 (XBSX2)</DisplayName>
+          -		<PublisherDisplayName>Skitzelles</PublisherDisplayName>
+          +		<DisplayName>XBSX2 Game Vault SSE4 Test</DisplayName>
+          +		<PublisherDisplayName>Local Test Build</PublisherDisplayName>
+           		<Logo>Assets\StoreLogo.png</Logo>
+           	</Properties>
+           
+          @@ -34,7 +34,7 @@
+           		  EntryPoint="pcsx2_uwp.App">
+           
+           			<uap:VisualElements
+          -			  DisplayName="Game Vault · PS2 (XBSX2)"
+          +			  DisplayName="XBSX2 Game Vault SSE4 Test"
+           			  Description="XBSX2 (PlayStation 2 emulator by SternXD, based on PCSX2) built for Game Vault: plays from any USB drive and from the console's disc drive"
+           			  Square150x150Logo="Assets\Square150x150Logo.png"
+           			  Square44x44Logo="Assets\Square44x44Logo.png"
+          @@ -49,7 +49,7 @@
+           			<Extensions>
+           				<uap:Extension Category="windows.protocol">
+           					<!-- its own link name, so it never competes with the original XBSX2 for "xbsx2:" -->
+          -					<uap:Protocol Name="gamevault-xbsx2" />
+          +					<uap:Protocol Name="gamevault-xbsx2-sse4test" />
+           				</uap:Extension>
+           			</Extensions>
+           
+          --- a/pcsx2/ImGui/FullscreenUI.cpp
+          +++ b/pcsx2/ImGui/FullscreenUI.cpp
+          @@ -1543,13 +1543,11 @@
+           		{
+           			DoStartFile();
+           		}
+          -#ifndef WINRT_XBOX // XBox/UWP: No disc support
+           		if (HorizontalMenuSvgItem("fullscreenui/drive-cdrom.svg", FSUI_CSTR("Start Disc"),
+          -				FSUI_CSTR("Start a game from a disc in your PC's DVD drive.")))
+          +				FSUI_CSTR("Start a game from a disc in your DVD drive.")))
+           		{
+           			DoStartDisc();
+           		}
+          -#endif // !WINRT_XBOX
+           		if (HorizontalMenuSvgItem("fullscreenui/start-bios.svg", FSUI_CSTR("Start BIOS"),
+           				FSUI_CSTR("Start the console without any disc inserted.")))
+           		{
+          PATCH
+          git apply --check --ignore-whitespace sse4-test.patch
+          git apply --ignore-whitespace sse4-test.patch
+      - name: Cache UWP dependencies
+        uses: actions/cache@v4
+        with:
+          path: deps
+          key: uwp-sse4-windows-2025-${{ hashFiles('.github/workflows/scripts/uwp/build-dependencies-uwp.bat', '.github/workflows/scripts/common/*.patch') }}
+      - name: Build and sign SSE4 package
+        shell: powershell
+        run: |
+          # Experimental local build. Run in a VS 2022 Developer PowerShell (x64).
+          $ErrorActionPreference = 'Stop'
+          Set-Location $env:GITHUB_WORKSPACE
+          function Run-Native {
+              param([string]$Exe, [string[]]$Arguments)
+              & $Exe @Arguments
+              if ($LASTEXITCODE -ne 0) { throw "$Exe failed ($LASTEXITCODE)" }
+          }
+          foreach ($tool in @('msbuild.exe','nuget.exe','git.exe')) {
+              if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "Missing $tool. See SSE4-TEST-README.txt." }
+          }
+          if (-not (Test-Path 'deps\include') -or -not (Test-Path 'deps\lib') -or -not (Test-Path 'deps\bin')) {
+              $env:DEBUG = '0'
+              Run-Native 'cmd.exe' @('/c','.github\workflows\scripts\uwp\build-dependencies-uwp.bat')
+          }
+          Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
+          Run-Native 'msbuild.exe' @('PCSX2_qt.sln','/m','/v:m','/p:PlatformToolset=v143','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true')
+          # Generate a new local signing certificate; never use the upstream developer's key.
+          $subject = 'CN=XBSX2-SSE4-LocalTest'
+          $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } | Sort-Object NotAfter -Descending | Select-Object -First 1
+          if (-not $cert) {
+              $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
+          }
+          $out = Join-Path $env:GITHUB_WORKSPACE 'SSE4-AppPackages'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'XBSX2-SSE4-LocalTest.cer') | Out-Null
+          $pw = [Guid]::NewGuid().ToString('N')
+          $secure = ConvertTo-SecureString $pw -AsPlainText -Force
+          $pfx = Join-Path $env:TEMP ('XBSX2-SSE4-' + [Guid]::NewGuid().ToString('N') + '.pfx')
+          try {
+              Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $secure | Out-Null
+              $arguments = @('PCSX2_qt.sln','/m','/v:m','/nologo','/p:PlatformToolset=v143','/p:Configuration=Release','/p:Platform=x64','/t:pcsx2-uwp','/p:AppxBundle=Always','/p:AppxBundlePlatforms=x64','/p:AppxPackageSigningEnabled=true',"/p:PackageCertificateKeyFile=$pfx","/p:PackageCertificatePassword=$pw","/p:PackageCertificateThumbprint=$($cert.Thumbprint)","/p:AppxPackageDir=$out\",'/p:AppxSymbolPackageEnabled=false')
+              Run-Native 'msbuild.exe' $arguments
+          } finally {
+              Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
+          Get-ChildItem $out -Recurse -File | Where-Object { $_.Extension -in '.appxbundle','.msixbundle','.appx','.msix','.cer' } | Select-Object FullName
+          Write-Host "Build completed. Inspect $out for the bundle and dependencies."
+      - name: Upload installable packages only
+        uses: actions/upload-artifact@v4
+        with:
+          name: XBSX2-GameVault-SSE4-test
+          path: |
+            SSE4-AppPackages/**/*.appx
+            SSE4-AppPackages/**/*.appxbundle
+            SSE4-AppPackages/**/*.msix
+            SSE4-AppPackages/**/*.msixbundle
+            SSE4-AppPackages/**/*.cer
+          if-no-files-found: error
