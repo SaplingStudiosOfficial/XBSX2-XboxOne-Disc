@@ -1,4 +1,4 @@
-name: Build CrowPS2 V6.14 EE Performance Bundle (Xbox One SSE4)
+name: Build CrowPS2 V6.15 EE Event Fast Paths (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -59,10 +59,10 @@ on:
         options: [packed, stock]
         default: packed
       ee_cpu:
-        description: "EE scheduling, SIF FIFO and scalar IPU bit reader optimizations; stock is the control"
+        description: "event-fast adds EE and IOP event fast paths; optimized is the v6.14 control"
         type: choice
-        options: [optimized, stock]
-        default: optimized
+        options: [event-fast, optimized, stock]
+        default: event-fast
       ee_jit:
         description: 'ee-fast adds jump writeback elision and compact SLTI/SLTIU to V6.13; delay-link = V6.13 control'
         type: choice
@@ -2538,7 +2538,7 @@ jobs:
               change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
           # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
           change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.14.0"')
+          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.15.0"')
           import base64, io
           from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
           
@@ -3823,8 +3823,8 @@ jobs:
               p.write_bytes(d.replace(a,b))
           
           mode=os.environ.get('CROW_EE_CPU','optimized')
-          assert mode in ('optimized','stock')
-          if mode=='optimized':
+          assert mode in ('event-fast','optimized','stock')
+          if mode in ('event-fast','optimized'):
               # Preserve the original float conversion/truncation and PS1 clock fallback.
               # PS2's normal clock ratio is exactly 8, so avoid a runtime FP division.
               for f in ('pcsx2/R5900.cpp','pcsx2/R3000A.cpp'):
@@ -3864,6 +3864,115 @@ jobs:
                   change(f,f'\tCpuVU{i}->ExecuteBlock();',f'\t{{\n\t\tstatic thread_local unsigned crow_vu{i}_seq = {23+i*16};\n\t\tCrowEEProfile::Scope crow_vu{i}(CrowEEProfile::VU{i}, crow_vu{i}_seq);\n\t\tCpuVU{i}->ExecuteBlock();\n\t}}')
               change('pcsx2-uwp/src/UWPHost.cpp','"VIF1 transfer"};','"VIF1 transfer", "EE DMA interrupt scan (inclusive)", "VU0 on EE thread", "VU1 sync on EE thread"};')
           print('CrowPS2 V6.6 EE mode:',mode)
+          PYTHON
+          git diff --check
+      - name: Apply V6.15 EE and IOP event fast paths
+        if: inputs.ee_cpu == 'event-fast'
+        shell: bash
+        env:
+          EE_PROFILE: ${{ inputs.ee_profile }}
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          import os
+
+          def change(file, old, new):
+              path = Path(file)
+              data = path.read_bytes()
+              nl = b'\r\n' if b'\r\n' in data else b'\n'
+              a = old.encode().replace(b'\n', nl)
+              b = new.encode().replace(b'\n', nl)
+              assert data.count(a) == 1, (file, old[:90], data.count(a))
+              path.write_bytes(data.replace(a, b))
+
+          ee = 'pcsx2/R5900.cpp'
+          iop = 'pcsx2/R3000A.cpp'
+          for file in (ee, iop):
+              change(file, '#include "Common.h"', '#include "Common.h"\n\n#include <bit>')
+          change(ee, '\teeRunInterruptScan = INT_RUNNING;\n\n\twhile', '''\t// With a single future event there is no handler to run or rescan.
+          \t// Use the original signed cycle checks and keep the same next deadline.
+          \tconstexpr u32 scanned =
+          \t\t(1u << VU_MTVU_BUSY) | (1u << DMAC_VIF1) | (1u << DMAC_GIF) |
+          \t\t(1u << DMAC_SIF0) | (1u << DMAC_SIF1) | (1u << DMAC_VIF0) |
+          \t\t(1u << DMAC_FROM_IPU) | (1u << DMAC_TO_IPU) | (1u << IPU_PROCESS) |
+          \t\t(1u << DMAC_FROM_SPR) | (1u << DMAC_TO_SPR) | (1u << DMAC_MFIFO_VIF) |
+          \t\t(1u << DMAC_MFIFO_GIF) | (1u << VIF_VU0_FINISH) | (1u << VIF_VU1_FINISH);
+          \tconst u32 pending = cpuRegs.interrupt;
+          \tif (std::has_single_bit(pending) && (pending & scanned) && !CHECK_INSTANTDMAHACK &&
+          		eeRunInterruptScan == INT_NOT_RUNNING)
+          \t{
+          \t\tconst unsigned n = std::countr_zero(pending);
+          \t\tif (!cpuTestCycle(cpuRegs.sCycle[n], cpuRegs.eCycle[n]))
+          \t\t{
+          \t\t\tcpuSetNextEvent(cpuRegs.sCycle[n], cpuRegs.eCycle[n]);
+          \t\t\treturn ((pending & 0x1FFFF) & ~cpuRegs.dmastall) != 0;
+          \t\t}
+          \t}
+
+          \teeRunInterruptScan = INT_RUNNING;
+
+          \twhile''')
+          change(iop, 'static __fi void _psxTestInterrupts()\n{', '''static __fi void _psxTestInterrupts()
+          {
+          \tconstexpr u32 scanned =
+          \t\t(1u << IopEvt_SIF0) | (1u << IopEvt_SIF1) | (1u << IopEvt_SIF2) |
+          \t\t(1u << IopEvt_SIO) | (1u << IopEvt_CdvdSectorReady) | (1u << IopEvt_CdvdRead) |
+          \t\t(1u << IopEvt_Cdvd) | (1u << IopEvt_Dma11) | (1u << IopEvt_Dma12) |
+          \t\t(1u << IopEvt_Cdrom) | (1u << IopEvt_CdromRead) | (1u << IopEvt_DEV9) |
+          \t\t(1u << IopEvt_USB);
+          \tconst u32 pending = psxRegs.interrupt;
+          \tif (std::has_single_bit(pending) && (pending & scanned))
+          \t{
+          \t\tconst unsigned n = std::countr_zero(pending);
+          \t\tif (!psxTestCycle(psxRegs.sCycle[n], psxRegs.eCycle[n]))
+          \t\t{
+          \t\t\tpsxSetNextBranch(psxRegs.sCycle[n], psxRegs.eCycle[n]);
+          \t\t\treturn;
+          \t\t}
+          \t}
+          ''')
+          # CP0 first avoids touching IOP hardware registers when CPU exceptions are masked.
+          # Keep the existing predicate, profiler/trace calls, and exception effects.
+          change(iop, '''\tif ((psxHu32(HW_ICTRL) != 0) && ((psxHu32(HW_ISTAT) & psxHu32(HW_IMASK)) != 0))
+          \t{
+          \t\tif ((psxRegs.CP0.n.Status & 0xFE01) >= 0x401)
+          \t\t{
+          \t\t\tPSXCPU_LOG("Interrupt: %x  %x", psxHu32(HW_ISTAT), psxHu32(HW_IMASK));
+          \t\t\tpsxException(0, 0);
+          \t\t\tiopEventAction = true;
+          \t\t}
+          \t}''', '''\tif ((psxRegs.CP0.n.Status & 0xFE01) >= 0x401 &&
+          \t\tpsxHu32(HW_ICTRL) != 0 && (psxHu32(HW_ISTAT) & psxHu32(HW_IMASK)) != 0)
+          \t{
+          \t\tPSXCPU_LOG("Interrupt: %x  %x", psxHu32(HW_ISTAT), psxHu32(HW_IMASK));
+          \t\tpsxException(0, 0);
+          \t\tiopEventAction = true;
+          \t}''')
+          if os.environ.get('EE_PROFILE') == 'sample':
+              header = 'pcsx2/CrowEEProfile.h'
+              change(header, 'inline Counter counters[Count];', '''inline Counter counters[Count];
+          inline std::atomic<std::uint64_t> eeDeferredSamples{}, iopDeferredSamples{};
+          inline void RecordDeferral(std::atomic<std::uint64_t>& samples, unsigned& sequence)
+          {
+              if ((++sequence & 63u) == 0)
+                  samples.fetch_add(1, std::memory_order_relaxed);
+          }''')
+              change(ee, '\t\t\tcpuSetNextEvent(cpuRegs.sCycle[n], cpuRegs.eCycle[n]);',
+                  '\t\t\tstatic thread_local unsigned crow_deferral_seq = 0;\n'
+                  '\t\t\tCrowEEProfile::RecordDeferral(CrowEEProfile::eeDeferredSamples, crow_deferral_seq);\n'
+                  '\t\t\tcpuSetNextEvent(cpuRegs.sCycle[n], cpuRegs.eCycle[n]);')
+              change(iop, '#include "Common.h"', '#include "Common.h"\n#include "CrowEEProfile.h"')
+              change(iop, '\t\t\tpsxSetNextBranch(psxRegs.sCycle[n], psxRegs.eCycle[n]);',
+                  '\t\t\tstatic thread_local unsigned crow_deferral_seq = 0;\n'
+                  '\t\t\tCrowEEProfile::RecordDeferral(CrowEEProfile::iopDeferredSamples, crow_deferral_seq);\n'
+                  '\t\t\tpsxSetNextBranch(psxRegs.sCycle[n], psxRegs.eCycle[n]);')
+              host = 'pcsx2-uwp/src/UWPHost.cpp'
+              change(host, '\tfor (unsigned i=0; i<CrowEEProfile::Count; ++i)', '''\tconst auto eeDeferrals = CrowEEProfile::eeDeferredSamples.exchange(0, std::memory_order_relaxed);
+          \tconst auto iopDeferrals = CrowEEProfile::iopDeferredSamples.exchange(0, std::memory_order_relaxed);
+          \tConsole.WriteLn(fmt::format("Crow CPU sample: fast deferrals over {:.1f}s (estimated): EE {}, IOP {}",
+          \t\tseconds, eeDeferrals * 64, iopDeferrals * 64));
+          \tfor (unsigned i=0; i<CrowEEProfile::Count; ++i)''')
+          print('V6.15: EE and IOP future interrupt deferrals and masked IOP poll fast path')
           PYTHON
           git diff --check
       - name: Add opt-in adaptive EE cycle rate trials
@@ -4235,7 +4344,7 @@ jobs:
               if (-not $env:CROW_LLVM_DIR) { throw 'Missing verified LLVM installation path.' }
               $toolArgs = @('/p:DefaultPlatformToolset=v143','/p:WholeProgramOptimization=false',"/p:LLVMInstallDir=$($env:CROW_LLVM_DIR.TrimEnd('\'))/")
           } elseif ($env:CROW_COMPILER -ne 'msvc') { throw 'Unknown compiler mode.' }
-          Write-Host "CrowPS2 V6.14: $env:CROW_COMPILER / Release / x64"
+          Write-Host "CrowPS2 V6.15: $env:CROW_COMPILER / Release / x64"
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' (@('PCSX2_qt.sln','/m','/v:m','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true',"/flp:logfile=$diag\restore-errors.txt;errorsonly") + $toolArgs)
           # Inspect evaluated toolsets before committing to a full compilation.
@@ -4275,13 +4384,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.14-build-diagnostics-${{ github.run_id }}
+          name: CrowPS2-V6.15-build-diagnostics-${{ github.run_id }}
           path: CrowBuildDiagnostics/
           if-no-files-found: ignore
       - name: Upload matching executable and debugging symbols
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.14-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
+          name: CrowPS2-V6.15-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
           path: |
             build/lib-*/pcsx2-uwp*.exe
             build/lib-*/pcsx2-uwp*.pdb
@@ -4291,7 +4400,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.14-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
+          name: CrowPS2-V6.15-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
