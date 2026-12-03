@@ -1,4 +1,4 @@
-name: Build CrowPS2 V6.16 EE Scheduler Telemetry (Xbox One SSE4)
+name: Build CrowPS2 V6.17 EE and IOP Slice Fast Paths (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -47,7 +47,7 @@ on:
         description: 'Sample EE subsystem timings in log (diagnostic only; off for benchmarks)'
         type: choice
         options: ["off", sample]
-        default: sample
+        default: "off"
       cpu_pipeline:
         description: 'CPU graphics pipeline: GIF batching and VIF cache (stock for comparison)'
         type: choice
@@ -59,10 +59,10 @@ on:
         options: [packed, stock]
         default: packed
       ee_cpu:
-        description: "event-fast adds EE and IOP event fast paths; optimized is the v6.14 control"
+        description: "slice-fast adds a lean Win64 IOP entry frame; event-fast is the v6.15 control"
         type: choice
-        options: [event-fast, optimized, stock]
-        default: event-fast
+        options: [slice-fast, event-fast, optimized, stock]
+        default: slice-fast
       ee_jit:
         description: 'ee-fast adds jump writeback elision and compact SLTI/SLTIU to V6.13; delay-link = V6.13 control'
         type: choice
@@ -2538,7 +2538,7 @@ jobs:
               change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
           # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
           change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.16.0"')
+          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.17.0"')
           import base64, io
           from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
           
@@ -3823,8 +3823,8 @@ jobs:
               p.write_bytes(d.replace(a,b))
           
           mode=os.environ.get('CROW_EE_CPU','optimized')
-          assert mode in ('event-fast','optimized','stock')
-          if mode in ('event-fast','optimized'):
+          assert mode in ('slice-fast','event-fast','optimized','stock')
+          if mode in ('slice-fast','event-fast','optimized'):
               # Preserve the original float conversion/truncation and PS1 clock fallback.
               # PS2's normal clock ratio is exactly 8, so avoid a runtime FP division.
               for f in ('pcsx2/R5900.cpp','pcsx2/R3000A.cpp'):
@@ -3867,7 +3867,7 @@ jobs:
           PYTHON
           git diff --check
       - name: Apply V6.15 EE and IOP event fast paths
-        if: inputs.ee_cpu == 'event-fast'
+        if: inputs.ee_cpu == 'event-fast' || inputs.ee_cpu == 'slice-fast'
         shell: bash
         env:
           EE_PROFILE: ${{ inputs.ee_profile }}
@@ -3972,84 +3972,6 @@ jobs:
           \tConsole.WriteLn(fmt::format("Crow CPU sample: fast deferrals over {:.1f}s (estimated): EE {}, IOP {}",
           \t\tseconds, eeDeferrals * 64, iopDeferrals * 64));
           \tfor (unsigned i=0; i<CrowEEProfile::Count; ++i)''')
-          if os.environ.get('EE_PROFILE') == 'sample':
-              header = 'pcsx2/CrowEEProfile.h'
-              change(header, 'inline Counter counters[Count];', '''inline Counter counters[Count];
-          enum Metric { EventsSeen, TotalNs, IopNs, DmaNs, Slices, PositiveBudget, Executed,
-              NoProgress, Interrupted, BudgetExhausted, OtherReturn,
-              Forced, DefaultDeadline, IopStage, TimerStage, DmaStage, VuStage,
-              IopDeadline, CounterDeadline, MetricCount };
-          inline std::atomic<std::uint64_t> scheduler[MetricCount]{};
-          inline void Add(Metric metric, std::uint64_t value = 1)
-          {
-              scheduler[metric].fetch_add(value, std::memory_order_relaxed);
-          }
-          inline std::uint64_t Elapsed(Clock::time_point start)
-          {
-              return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
-          }''')
-              change(ee, '\tCrowEEProfile::Scope crow_event(CrowEEProfile::Event, crow_event_seq);', '''\tCrowEEProfile::Scope crow_event(CrowEEProfile::Event, crow_event_seq);
-          \tusing namespace CrowEEProfile;
-          \tconst bool trace = (crow_event_seq & 1023u) == 0;
-          \tstatic thread_local u64 lastDeadline = 0;
-          \tstatic thread_local Metric lastSource = Forced;
-          \tconst auto started = trace ? Clock::now() : Clock::time_point{};
-          \tu64 iopTime = 0, dmaTime = 0, trackedDeadline = cpuRegs.cycle + eeWaitCycles;
-          \tMetric source = DefaultDeadline;
-          \tif (trace)
-          \t\tAdd(cpuRegs.nextEventCycle == lastDeadline ? lastSource : Forced);
-          \tconst auto track = [&](Metric stage) {
-          \t\tif (cpuRegs.nextEventCycle != trackedDeadline)
-          \t\t{
-          \t\t\tsource = stage;
-          \t\t\ttrackedDeadline = cpuRegs.nextEventCycle;
-          \t\t}
-          \t};''')
-              change(ee, '\t\t\tEEsCycle = psxCpu->ExecuteBlock(EEsCycle);', '''\t\t\tif (trace)
-          \t\t\t{
-          \t\t\t\tconst auto start = Clock::now();
-          \t\t\t\tconst auto cycles = psxRegs.cycle;
-          \t\t\t\tconst auto budget = EEsCycle;
-          \t\t\t\tEEsCycle = psxCpu->ExecuteBlock(EEsCycle);
-          \t\t\t\tiopTime = Elapsed(start);
-          \t\t\t\tAdd(Slices);
-          \t\t\t\tAdd(PositiveBudget, budget > 0 ? budget : 0);
-          \t\t\t\tAdd(Executed, psxRegs.cycle - cycles);
-          \t\t\t\tif (psxRegs.cycle == cycles) Add(NoProgress);
-          \t\t\t\tAdd(psxRegs.iopBreak > 0 ? Interrupted :
-          \t\t\t\t\t(EEsCycle <= 0 ? BudgetExhausted : OtherReturn));
-          \t\t\t}
-          \t\t\telse
-          \t\t\t\tEEsCycle = psxCpu->ExecuteBlock(EEsCycle);''')
-              change(ee, '\tiopEventTest();', '\tiopEventTest();\n\ttrack(IopStage);')
-              change(ee, '\t_cpuTestTIMR();\n\n\t// ---- Interrupts', '\t_cpuTestTIMR();\n\ttrack(TimerStage);\n\tconst auto dmaStart = trace ? Clock::now() : Clock::time_point{};\n\n\t// ---- Interrupts')
-              change(ee, '\t// ---- VU Sync', '\tif (trace) dmaTime = Elapsed(dmaStart);\n\ttrack(DmaStage);\n\n\t// ---- VU Sync')
-              change(ee, '\t// ---- Schedule Next Event Test', '\ttrack(VuStage);\n\t// ---- Schedule Next Event Test')
-              change(ee, '\t// Apply vsync and other counter nextCycles', '\ttrack(IopDeadline);\n\t// Apply vsync and other counter nextCycles')
-              change(ee, '\teeEventTestIsActive = false;\n}', '''\ttrack(CounterDeadline);
-          \tlastDeadline = cpuRegs.nextEventCycle;
-          \tlastSource = source;
-          \tif (trace)
-          \t{
-          \t\tAdd(TotalNs, Elapsed(started));
-          \t\tAdd(IopNs, iopTime);
-          \t\tAdd(DmaNs, dmaTime);
-          \t\tAdd(EventsSeen);
-          \t}
-          \teeEventTestIsActive = false;
-          }''')
-              change(host, '\tconst auto eeDeferrals', '''\tusing namespace CrowEEProfile;
-          \tstd::uint64_t v[MetricCount];
-          \tfor (unsigned i = 0; i < MetricCount; ++i)
-          \t\tv[i] = scheduler[i].exchange(0, std::memory_order_relaxed);
-          \tif (v[EventsSeen])
-          \t{
-          \t\tConsole.WriteLn(fmt::format("Crow scheduler: {} events sampled; deadline sources external/forced {}, default {}, IOP stage {}, timer stage {}, DMA {}, VU {}, IOP deadline {}, counter {}",
-          \t\t\tv[EventsSeen], v[Forced], v[DefaultDeadline], v[IopStage], v[TimerStage], v[DmaStage], v[VuStage], v[IopDeadline], v[CounterDeadline]));
-          \t\tConsole.WriteLn(fmt::format("Crow scheduler: sampled ns event total {}, IOP execution {}, DMA scan {}; IOP slices {}, positive EE budget cycles {}, executed IOP cycles {}, no progress {}, interrupted {}, budget exhausted {}, other {}",
-          \t\t\tv[TotalNs], v[IopNs], v[DmaNs], v[Slices], v[PositiveBudget], v[Executed], v[NoProgress], v[Interrupted], v[BudgetExhausted], v[OtherReturn]));
-          \t}
-          \tconst auto eeDeferrals''')
           print('V6.15: EE and IOP future interrupt deferrals and masked IOP poll fast path')
           PYTHON
           git diff --check
@@ -4313,6 +4235,59 @@ jobs:
       - *ee_patch_4
       - *ee_patch_5
       - *ee_patch_6
+      - name: Apply V6.17 lean Win64 IOP entry frame
+        if: inputs.ee_cpu == 'slice-fast'
+        shell: bash
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+
+          path = Path('pcsx2/x86/iR3000A.cpp')
+          data = path.read_bytes()
+          nl = b'\r\n' if b'\r\n' in data else b'\n'
+          old = '''\t{ // Properly scope the frame prologue/epilogue'''
+          new = '''#if defined(_WIN32) && !defined(ENABLE_VTUNE)
+          \t// The IOP compiler only allocates GPRs. Native helpers preserve
+          \t// Win64 nonvolatile XMM registers under their own ABI.
+          \t// Eight pushes plus 40 bytes leave RSP 16-byte aligned at
+          \t// calls and retain all 32 bytes of required shadow space.
+          \txPUSH(rbp);
+          \txPUSH(rbx);
+          \txPUSH(r12);
+          \txPUSH(r13);
+          \txPUSH(r14);
+          \txPUSH(r15);
+          \txPUSH(rdi);
+          \txPUSH(rsi);
+          \txSUB(rsp, 40);
+          \tif (u8* ptr = xGetTextPtr())
+          \t\txLoadFarAddr(RTEXTPTR, ptr);
+          \txJMP((void*)iopDispatcherReg);
+
+          \tiopExitRecompiledCode = xGetPtr();
+          \txADD(rsp, 40);
+          \txPOP(rsi);
+          \txPOP(rdi);
+          \txPOP(r15);
+          \txPOP(r14);
+          \txPOP(r13);
+          \txPOP(r12);
+          \txPOP(rbx);
+          \txPOP(rbp);
+          #else
+          \t{ // Properly scope the frame prologue/epilogue'''
+          a = old.encode().replace(b'\n', nl)
+          b = new.encode().replace(b'\n', nl)
+          assert data.count(a) == 1
+          data = data.replace(a, b)
+          tail = '\t\tiopExitRecompiledCode = xGetPtr();\n\t}\n\n\txRET();'
+          a = tail.encode().replace(b'\n', nl)
+          b = tail.replace('\n\n\txRET();', '\n#endif\n\n\txRET();').encode().replace(b'\n', nl)
+          assert data.count(a) == 1
+          path.write_bytes(data.replace(a, b))
+          print('V6.17: omit ten XMM saves and restores per Win64 IOP slice')
+          PYTHON
+          git diff --check
       - name: Configure Jaguar hybrid compiler
         if: inputs.compiler != 'msvc'
         shell: bash
@@ -4422,7 +4397,7 @@ jobs:
               if (-not $env:CROW_LLVM_DIR) { throw 'Missing verified LLVM installation path.' }
               $toolArgs = @('/p:DefaultPlatformToolset=v143','/p:WholeProgramOptimization=false',"/p:LLVMInstallDir=$($env:CROW_LLVM_DIR.TrimEnd('\'))/")
           } elseif ($env:CROW_COMPILER -ne 'msvc') { throw 'Unknown compiler mode.' }
-          Write-Host "CrowPS2 V6.16: $env:CROW_COMPILER / Release / x64"
+          Write-Host "CrowPS2 V6.17: $env:CROW_COMPILER / Release / x64"
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' (@('PCSX2_qt.sln','/m','/v:m','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true',"/flp:logfile=$diag\restore-errors.txt;errorsonly") + $toolArgs)
           # Inspect evaluated toolsets before committing to a full compilation.
@@ -4462,13 +4437,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.16-build-diagnostics-${{ github.run_id }}
+          name: CrowPS2-V6.17-build-diagnostics-${{ github.run_id }}
           path: CrowBuildDiagnostics/
           if-no-files-found: ignore
       - name: Upload matching executable and debugging symbols
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.16-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
+          name: CrowPS2-V6.17-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
           path: |
             build/lib-*/pcsx2-uwp*.exe
             build/lib-*/pcsx2-uwp*.pdb
@@ -4478,7 +4453,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.16-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
+          name: CrowPS2-V6.17-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
