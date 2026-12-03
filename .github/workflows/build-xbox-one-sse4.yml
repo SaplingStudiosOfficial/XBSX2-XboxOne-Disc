@@ -1,4 +1,4 @@
-name: Build CrowPS2 V1 (Xbox One SSE4)
+name: Build CrowPS2 V2 (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -16,6 +16,13 @@ on:
           - speed
           - size
         default: speed
+      gta_draw_buffering:
+        description: 'Experimental GTA San Andreas draw buffering (may cause visual glitches; compare separately)'
+        type: choice
+        options:
+          - "off"
+          - "on"
+        default: "off"
 permissions:
   contents: read
 jobs:
@@ -47,8 +54,8 @@ jobs:
            	<Identity
           -	  Name="GamerDad.XBSX2ForGameVault"
           -	  Publisher="CN=GamerDad"
-          +	  Name="LocalTest.CrowPS2V1"
-          +	  Publisher="CN=CrowPS2-V1-LocalTest"
+          +	  Name="LocalTest.CrowPS2V2"
+          +	  Publisher="CN=CrowPS2-V2-LocalTest"
            	  Version="2.0.9.23" />
            
            	<Properties>
@@ -73,7 +80,7 @@ jobs:
            				<uap:Extension Category="windows.protocol">
            					<!-- its own link name, so it never competes with the original XBSX2 for "xbsx2:" -->
           -					<uap:Protocol Name="gamevault-xbsx2" />
-          +					<uap:Protocol Name="crowps2-v1" />
+          +					<uap:Protocol Name="crowps2-v2" />
            				</uap:Extension>
            			</Extensions>
            
@@ -1090,6 +1097,18 @@ jobs:
           body=s[a:b].split('\n',1)[1].rsplit('\n\t};',1)[0]
           body='\n'.join(line[1:] if line.startswith('\t') else line for line in body.splitlines())
           body='\n'.join(line for line in body.splitlines() if '"OsdShow' not in line)
+          # Keep guest CPU timing and full texture caching in all profiles. Renderer and MTVU
+          # are independent A/B settings, not reset by choosing a profile.
+          body='\n'.join(line for line in body.splitlines() if '"Renderer"' not in line and '"vuThread"' not in line and 'const bool fast' not in line)
+          for old,new in [
+              ('max ? -2 : fast ? -1 : 0', '0'),
+              ('fast ? TexturePreloadingLevel::Partial : TexturePreloadingLevel::Full', 'TexturePreloadingLevel::Full'),
+              ('max ? AccBlendLevel::Minimum : AccBlendLevel::Basic', 'level >= 1 ? AccBlendLevel::Minimum : AccBlendLevel::Basic'),
+              ('"hw_mipmap", !max', '"hw_mipmap", true'),
+          ]:
+              assert body.count(old)==1, old
+              body=body.replace(old,new)
+          assert '"EECycleRate", 0' in body and '"EECycleSkip", 0' in body
           # The old detailed Emulation page is not reachable, but keep its original implementation valid.
           helper='''// CrowPS2 shares these actions between the home settings and the pause menu.
           #if defined(WINRT_XBOX)
@@ -1145,7 +1164,7 @@ jobs:
           				SetSettingsChanged(global);
           			};
           			if (index == 2)
-          				OpenConfirmMessageDialog("Maximum Performance", "Experimental speed hacks may cause incorrect timing or graphics. Apply anyway?",
+          				OpenConfirmMessageDialog("Maximum Performance", "Maximum uses unsynchronized GPU readbacks and minimum blending. Visual effects may be incorrect. Apply anyway?",
           					[apply](bool confirmed) { if (confirmed) apply(); });
           			else
           				apply();
@@ -1199,6 +1218,12 @@ jobs:
           	DrawIntRangeSetting(bsi, "Volume", "Game audio volume.", "SPU2/Output", "StandardVolume", 100, 0, 100, "%d%%");
           	MenuHeading("Saves");
           	DrawFolderSetting(bsi, "Save States Directory", "Folders", "Savestates", EmuFolders::Savestates);
+          	MenuHeading("Performance Testing (optional)");
+          	static constexpr const char* renderer_labels[] = {"Direct3D 11", "Direct3D 12"};
+          	static constexpr const char* renderer_values[] = {"3", "15"};
+          	DrawStringListSetting(bsi, "Graphics API", "Compare DX11 and DX12; restart the game for a clean test.", "EmuCore/GS", "Renderer", "3",
+          		renderer_labels, renderer_values, std::size(renderer_labels), false);
+          	DrawToggleSetting(bsi, "Multithreaded VU1", "Normally on. Compare off if the game is slower or unstable.", "EmuCore/Speedhacks", "vuThread", true);
           	MenuHeading("CPU Scheduling (optional)");
           	DrawToggleSetting(bsi, "Thread Pinning", "Leave off unless testing improves performance.", "EmuCore", "EnableThreadPinning", false);
           	static constexpr const char* layouts[] = {"Ordered physical cores", "Shared L2", "Split GS / EE+VU"};
@@ -1370,7 +1395,7 @@ jobs:
               change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
           # App tile name and icon match the disc-first interface, without adding external assets/dependencies.
           change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.0.0"')
+          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.1.0.0"')
           import struct, zlib, math
           
           def png_chunk(kind, data):
@@ -1414,6 +1439,52 @@ jobs:
           PYTHON
           git diff --check
           git diff --stat
+      - name: Improve performance diagnostic logging
+        shell: bash
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          p=Path('pcsx2-uwp/src/UWPHost.cpp')
+          d=p.read_bytes()
+          def change(old,new):
+              global d
+              a,b=old.encode(),new.encode()
+              assert d.count(a)==1, old
+              d=d.replace(a,b)
+          change('s_fps = 0, s_ee = 0', 's_fps = 0, s_game_fps = 0, s_ee = 0')
+          change('s_fps += PerformanceMetrics::GetFPS();', 's_fps += PerformanceMetrics::GetFPS();\n\ts_game_fps += PerformanceMetrics::GetInternalFPS();')
+          change('Game Vault: frame rate {:.0f}, speed {:.0f}%', 'CrowPS2: VPS {:.1f}, internal FPS {:.1f}, speed {:.1f}%')
+          change('s_fps / n, s_speed / n, s_worst', 's_fps / n, s_game_fps / n, s_speed / n, s_worst')
+          change('s_fps = s_ee = s_gs', 's_fps = s_game_fps = s_ee = s_gs')
+          p.write_bytes(d)
+          PYTHON
+          git diff --check
+      - name: Optional GTA draw buffering experiment
+        shell: bash
+        env:
+          GTA_DRAW_BUFFERING: ${{ inputs.gta_draw_buffering }}
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          import os, re
+          enabled=os.environ.get('GTA_DRAW_BUFFERING','off')
+          assert enabled in ('off','on')
+          if enabled == 'on':
+              p=Path('bin/resources/GameIndex.yaml')
+              data=p.read_bytes()
+              nl=b'\r\n' if b'\r\n' in data else b'\n'
+              for serial in (b'SLUS-20946',b'SLES-52541',b'SLES-52927'):
+                  start=data.index(serial+b':'+nl)
+                  tail=data[start:]
+                  match=re.search(rb'(?m)^[A-Z][A-Z0-9-]+:\r?$', tail[len(serial)+1:])
+                  end=start+len(serial)+1+match.start() if match else len(data)
+                  block=data[start:end]
+                  assert b'drawBuffering:' not in block and block.count(b'  gsHWFixes:'+nl)==1,serial
+                  block=block.replace(b'  gsHWFixes:'+nl,b'  gsHWFixes:'+nl+b'    drawBuffering: 1 # CrowPS2 optional performance experiment.'+nl,1)
+                  data=data[:start]+block+data[end:]
+              p.write_bytes(data)
+          PYTHON
+          git diff --check
       - name: Cache UWP dependencies
         uses: actions/cache@v4
         with:
@@ -1440,14 +1511,14 @@ jobs:
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' @('PCSX2_qt.sln','/m','/v:m','/p:PlatformToolset=v143','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true')
           # Generate a new local signing certificate; never use the upstream developer's key.
-          $subject = 'CN=CrowPS2-V1-LocalTest'
+          $subject = 'CN=CrowPS2-V2-LocalTest'
           $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } | Sort-Object NotAfter -Descending | Select-Object -First 1
           if (-not $cert) {
               $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
           }
           $out = Join-Path $env:GITHUB_WORKSPACE 'SSE4-AppPackages'
           New-Item -ItemType Directory -Force $out | Out-Null
-          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V1-LocalTest.cer') | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V2-LocalTest.cer') | Out-Null
           $pw = [Guid]::NewGuid().ToString('N')
           $secure = ConvertTo-SecureString $pw -AsPlainText -Force
           $pfx = Join-Path $env:TEMP ('XBSX2-SSE4-' + [Guid]::NewGuid().ToString('N') + '.pfx')
@@ -1463,7 +1534,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V1-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}
+          name: CrowPS2-V2-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
