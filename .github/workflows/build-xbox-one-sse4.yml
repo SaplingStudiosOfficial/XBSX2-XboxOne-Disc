@@ -1,4 +1,4 @@
-name: Build Xbox One SSE4 V6 CPU Optimization and Auto Disc Boot
+name: Build CrowPS2 V1 (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -47,14 +47,14 @@ jobs:
            	<Identity
           -	  Name="GamerDad.XBSX2ForGameVault"
           -	  Publisher="CN=GamerDad"
-          +	  Name="LocalTest.XBSX2GameVaultSSE4V6"
-          +	  Publisher="CN=XBSX2-SSE4-V6-LocalTest"
+          +	  Name="LocalTest.CrowPS2V1"
+          +	  Publisher="CN=CrowPS2-V1-LocalTest"
            	  Version="2.0.9.23" />
            
            	<Properties>
           -		<DisplayName>Game Vault · PS2 (XBSX2)</DisplayName>
           -		<PublisherDisplayName>Skitzelles</PublisherDisplayName>
-          +		<DisplayName>XBSX2 Game Vault SSE4 V6</DisplayName>
+          +		<DisplayName>CrowPS2</DisplayName>
           +		<PublisherDisplayName>Local Test Build</PublisherDisplayName>
            		<Logo>Assets\StoreLogo.png</Logo>
            	</Properties>
@@ -64,7 +64,7 @@ jobs:
            
            			<uap:VisualElements
           -			  DisplayName="Game Vault · PS2 (XBSX2)"
-          +			  DisplayName="XBSX2 Game Vault SSE4 V6"
+          +			  DisplayName="CrowPS2"
            			  Description="XBSX2 (PlayStation 2 emulator by SternXD, based on PCSX2) built for Game Vault: plays from any USB drive and from the console's disc drive"
            			  Square150x150Logo="Assets\Square150x150Logo.png"
            			  Square44x44Logo="Assets\Square44x44Logo.png"
@@ -73,7 +73,7 @@ jobs:
            				<uap:Extension Category="windows.protocol">
            					<!-- its own link name, so it never competes with the original XBSX2 for "xbsx2:" -->
           -					<uap:Protocol Name="gamevault-xbsx2" />
-          +					<uap:Protocol Name="gamevault-xbsx2-sse4v6" />
+          +					<uap:Protocol Name="crowps2-v1" />
            				</uap:Extension>
            			</Extensions>
            
@@ -1059,6 +1059,361 @@ jobs:
           PYTHON
           git diff --check
           git diff --stat
+      - name: Apply CrowPS2 disc-first user interface
+        shell: bash
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          import re
+          
+          def change(file, old, new):
+              p = Path(file); data=p.read_bytes(); nl=b'\r\n' if b'\r\n' in data else b'\n'
+              a=old.encode().replace(b'\n',nl); b=new.encode().replace(b'\n',nl)
+              assert data.count(a)==1, (file,old[:100],data.count(a))
+              p.write_bytes(data.replace(a,b))
+          
+          def read(p): return Path(p).read_text(encoding='utf-8')
+          def replace_between(p, start, end, replacement):
+              text=read(p); assert text.count(start)==1, (p,start)
+              i=text.index(start); j=text.index(end,i+len(start)); change(p,text[i:j],replacement)
+          
+          ui='pcsx2/ImGui/FullscreenUI.cpp'
+          settings='pcsx2/ImGui/FullscreenUI_Settings.cpp'
+          internal='pcsx2/ImGui/FullscreenUI_Internal.h'
+          header='pcsx2/ImGui/FullscreenUI.h'
+          host='pcsx2-uwp/src/UWPHost.cpp'
+          
+          # Reuse V6's exact preset implementation; remove OSD changes so the metric toggle remains independent.
+          s=read(settings)
+          a=s.index('\tconst auto apply_xbox_perf = [](SettingsInterface* bsi, int level) {')
+          b=s.index('\n\t};', a)+len('\n\t};')
+          body=s[a:b].split('\n',1)[1].rsplit('\n\t};',1)[0]
+          body='\n'.join(line[1:] if line.startswith('\t') else line for line in body.splitlines())
+          body='\n'.join(line for line in body.splitlines() if '"OsdShow' not in line)
+          # The old detailed Emulation page is not reachable, but keep its original implementation valid.
+          helper='''// CrowPS2 shares these actions between the home settings and the pause menu.
+          #if defined(WINRT_XBOX)
+          static constexpr const char* s_crow_profiles[] = {"Balanced", "Performance", "Maximum"};
+          static constexpr const char* s_crow_metrics[] = {"OsdShowSpeed", "OsdShowFPS", "OsdShowVPS", "OsdShowResolution",
+          	"OsdShowHardwareInfo", "OsdShowGSStats", "OsdShowCPU", "OsdShowGPU", "OsdShowGPUDebug", "OsdShowGPUStats", "OsdShowFrameTimes"};
+          
+          static void CrowSetMetrics(SettingsInterface* bsi, bool enabled)
+          {
+          	for (const char* key : s_crow_metrics)
+          		bsi->SetBoolValue("EmuCore/GS", key, enabled);
+          	bsi->SetBoolValue("UI", "CrowMetrics", enabled);
+          }
+          
+          static void CrowApplyPreset(SettingsInterface* bsi, int level)
+          {
+          '''+body+'''
+          	bsi->SetIntValue("UI", "CrowProfile", level);
+          }
+          
+          void FullscreenUI::CrowInitializeSettings()
+          {
+          	// Only called while idle, before the first automatic disc boot.
+          	static bool initialized = false;
+          	if (initialized) return;
+          	initialized = true;
+          	auto lock = Host::GetSettingsLock();
+          	SettingsInterface* bsi = GetEditingSettingsInterface(false);
+          	if (bsi->GetIntValue("UI", "CrowProfile", -1) < 0)
+          	{
+          		CrowApplyPreset(bsi, 0);
+          		CrowSetMetrics(bsi, false);
+          		SetSettingsChanged(bsi);
+          	}
+          }
+          
+          void FullscreenUI::DrawCrowProfileAndMetrics(SettingsInterface* bsi)
+          {
+          	// Caller holds Host::GetSettingsLock(). Dialog callbacks reacquire it on a later frame.
+          	const int raw = bsi->GetIntValue("UI", "CrowProfile", 0);
+          	const int profile = (raw >= 0 && raw <= 2) ? raw : 0;
+          	if (ImGuiFullscreen::ActiveButtonWithRightText("Performance Profile", s_crow_profiles[profile], false))
+          	{
+          		ImGuiFullscreen::ChoiceDialogOptions choices;
+          		for (int i = 0; i < 3; i++) choices.emplace_back(s_crow_profiles[i], i == profile);
+          		OpenChoiceDialog("Performance Profile", false, std::move(choices), [](s32 index, const std::string&, bool) {
+          			CloseChoiceDialog();
+          			if (index < 0 || index > 2) return;
+          			const auto apply = [index]() {
+          				auto lock = Host::GetSettingsLock();
+          				SettingsInterface* global = GetEditingSettingsInterface(false);
+          				CrowApplyPreset(global, index);
+          				SetSettingsChanged(global);
+          			};
+          			if (index == 2)
+          				OpenConfirmMessageDialog("Maximum Performance", "Experimental speed hacks may cause incorrect timing or graphics. Apply anyway?",
+          					[apply](bool confirmed) { if (confirmed) apply(); });
+          			else
+          				apply();
+          		});
+          	}
+          	const bool metrics = bsi->GetBoolValue("UI", "CrowMetrics", false);
+          	if (ImGuiFullscreen::ActiveButtonWithRightText("Performance Metrics", metrics ? "On" : "Off", false))
+          	{
+          		CrowSetMetrics(bsi, !metrics);
+          		SetSettingsChanged(bsi);
+          	}
+          }
+          #endif
+          
+          '''
+          change(settings,'void FullscreenUI::DrawInterfaceSettingsPage()\n{',helper+'void FullscreenUI::DrawInterfaceSettingsPage()\n{')
+          change(internal,'\tvoid DrawInterfaceSettingsPage();','''	void DrawInterfaceSettingsPage();
+          #if defined(WINRT_XBOX)
+          	void CrowInitializeSettings();
+          	void DrawCrowProfileAndMetrics(SettingsInterface* bsi);
+          #endif''')
+          # Restrict visible settings tabs, leaving underlying functionality intact.
+          replace_between(settings,'\t\tstatic constexpr const char* global_icons[] = {','\t\tstatic constexpr const char* per_game_icons[] = {','''		static constexpr const char* global_icons[] = {
+          			ICON_FA_TV,
+          			ICON_PF_MICROCHIP,
+          			ICON_PF_GAMEPAD_ALT,
+          			ICON_PF_MEMORY_CARD,
+          		};
+          ''')
+          replace_between(settings,'\t\tstatic constexpr SettingsPage global_pages[] = {','\t\tstatic constexpr SettingsPage per_game_pages[] = {','''		static constexpr SettingsPage global_pages[] = {
+          			SettingsPage::Interface,
+          			SettingsPage::BIOS,
+          			SettingsPage::Controller,
+          			SettingsPage::MemoryCard,
+          		};
+          ''')
+          change(settings,'FSUI_NSTR("Interface Settings"),','FSUI_NSTR("CrowPS2 Settings"),')
+          # Basic page; BIOS, memory cards and controller pages retain existing tested code.
+          replace_between(settings,'void FullscreenUI::DrawInterfaceSettingsPage()\n{','void FullscreenUI::DrawBIOSSettingsPage()','''void FullscreenUI::DrawInterfaceSettingsPage()
+          {
+          	SettingsInterface* bsi = GetEditingSettingsInterface(false);
+          	BeginMenuButtons();
+          #if defined(WINRT_XBOX)
+          	MenuHeading("Play");
+          	DrawCrowProfileAndMetrics(bsi);
+          	if (MenuButton("Open Game File", "Optional: play a PS2 disc image from USB or storage.", !VMManager::HasValidVM()))
+          		DoStartFile();
+          	MenuHeading("Display and Sound");
+          	DrawStringListSetting(bsi, "Aspect Ratio", "Choose the screen shape.", "EmuCore/GS", "AspectRatio", "Auto 4:3/3:2",
+          		Pcsx2Config::GSOptions::AspectRatioNames, Pcsx2Config::GSOptions::AspectRatioNames, 0, false);
+          	DrawIntRangeSetting(bsi, "Volume", "Game audio volume.", "SPU2/Output", "StandardVolume", 100, 0, 100, "%d%%");
+          	MenuHeading("Saves");
+          	DrawFolderSetting(bsi, "Save States Directory", "Folders", "Savestates", EmuFolders::Savestates);
+          	MenuHeading("CPU Scheduling (optional)");
+          	DrawToggleSetting(bsi, "Thread Pinning", "Leave off unless testing improves performance.", "EmuCore", "EnableThreadPinning", false);
+          	static constexpr const char* layouts[] = {"Ordered physical cores", "Shared L2", "Split GS / EE+VU"};
+          	DrawIntListSetting(bsi, "CPU Layout", "Only used with thread pinning enabled.", "EmuCore", "XboxOneAffinityLayout", 0,
+          		layouts, std::size(layouts), false, 0, bsi->GetBoolValue("EmuCore", "EnableThreadPinning", false));
+          #endif
+          	EndMenuButtons();
+          }
+          
+          ''')
+          # Clear any stale per-game editing state when entering settings from home (existing SwitchToSettings does that).
+          # Avoid entering the library from configuration, regardless of old ini values.
+          change(ui,'return Host::GetBaseBoolSettingValue("UI", "FullscreenUIDefaultToGameList", false);','return false; // CrowPS2 always starts at the disc screen.')
+          # Disc retry is queued via the CPU idle loop to avoid overlapping the asynchronous optical probe.
+          change(header,'\tbool IsDiscAutoBootMenu(); // atomic snapshot, safe on CPU thread','''	bool IsDiscAutoBootMenu(); // atomic snapshot, safe on CPU thread
+          	bool IsCrowDiscRetryRequested();
+          	bool ConsumeCrowDiscRetry();''')
+          change(ui,'static std::atomic_bool s_disc_autoboot_menu{false};','''static std::atomic_bool s_disc_autoboot_menu{false};
+          static std::atomic_bool s_crow_disc_retry{false};
+          bool FullscreenUI::IsCrowDiscRetryRequested()
+          {
+          	return s_crow_disc_retry.load(std::memory_order_acquire);
+          }
+          bool FullscreenUI::ConsumeCrowDiscRetry()
+          {
+          	return s_crow_disc_retry.exchange(false, std::memory_order_acq_rel);
+          }''')
+          change(ui,'\ts_disc_autoboot_menu.store(false, std::memory_order_release);\n#endif','\ts_disc_autoboot_menu.store(false, std::memory_order_release);\n\ts_crow_disc_retry.store(false, std::memory_order_release);\n#endif')
+          # Only the new home is an auto-boot surface; block dialogs.
+          change(ui,'''(s_current_main_window == MainWindowType::Landing || s_current_main_window == MainWindowType::StartGame ||
+          		 s_current_main_window == MainWindowType::GameList) && !AreAnyDialogsOpen()''','''s_current_main_window == MainWindowType::Landing && !AreAnyDialogsOpen()''')
+          change(host,'FullscreenUI::IsDiscAutoBootMenu() && Host::GetBaseBoolSettingValue("UI", "XboxDiscAutoBoot", true);','FullscreenUI::IsDiscAutoBootMenu(); // CrowPS2 is disc-first; auto-boot is always enabled.')
+          change(host,'''using namespace std::chrono;
+          	if (s_auto_disc_probe.valid())''','''using namespace std::chrono;
+          	// Explicit A-button retry: wait for the existing probe to finish, then use the normal physical disc boot path.
+          	if (FullscreenUI::IsCrowDiscRetryRequested() && XboxAutoDiscEligible())
+          	{
+          		if (s_auto_disc_probe.valid())
+          		{
+          			if (s_auto_disc_probe.wait_for(milliseconds(0)) != std::future_status::ready) return;
+          			try { (void)s_auto_disc_probe.get(); } catch (...) {}
+          		}
+          		if (!XboxAutoDiscEligible() || !FullscreenUI::ConsumeCrowDiscRetry()) return;
+          		s_auto_disc_consumed = true;
+          		VMBootParameters params;
+          		params.filename = "disc:";
+          		params.source_type = CDVD_SourceType::Disc;
+          		thread.startVM(std::move(params));
+          		return;
+          	}
+          	if (s_auto_disc_probe.valid())''')
+          # Main screen: no library, logo header, clock, or menu tiles. Draw a simple vector disc.
+          replace_between(ui,'void FullscreenUI::DrawLandingWindow()\n{','void FullscreenUI::DrawStartGameWindow()','''void FullscreenUI::DrawLandingWindow()
+          {
+          #if defined(WINRT_XBOX)
+          	CrowInitializeSettings();
+          	const ImVec2 display = ImGui::GetIO().DisplaySize;
+          	const float height = display.y - LayoutScale(LAYOUT_FOOTER_HEIGHT);
+          	if (BeginFullscreenWindow(ImVec2(0, 0), ImVec2(display.x, height), "crow_home", ImVec4(0.035f, 0.043f, 0.055f, 1.0f)))
+          	{
+          		ResetFocusHere();
+          		ImDrawList* dl = ImGui::GetWindowDrawList();
+          		const ImVec2 center(display.x * 0.5f, height * 0.42f);
+          		const float radius = LayoutScale(65.0f);
+          		const ImU32 disc = IM_COL32(222, 226, 232, 255);
+          		dl->AddCircle(center, radius, disc, 96, LayoutScale(3.0f));
+          		dl->AddCircle(center, radius * 0.31f, disc, 48, LayoutScale(2.0f));
+          		dl->AddCircleFilled(center, radius * 0.12f, disc, 32);
+          		dl->AddCircle(center, radius * 0.78f, IM_COL32(85, 96, 111, 255), 64, LayoutScale(1.0f));
+          		const char* text = "Insert PS2 Game";
+          		const float font_size = g_large_font.second * 1.25f;
+          		const ImVec2 ts = g_large_font.first->CalcTextSizeA(font_size, FLT_MAX, 0.0f, text);
+          		dl->AddText(g_large_font.first, font_size, ImVec2((display.x - ts.x) * 0.5f, center.y + radius + LayoutScale(32.0f)), disc, text);
+          		if (!AreAnyDialogsOpen() && !ImGuiFullscreen::IsMessageBoxDialogOpen() && !ImGuiFullscreen::IsInputDialogOpen())
+          		{
+          			if (WantsToCloseMenu())
+          			{
+          				s_crow_disc_retry.store(false, std::memory_order_release);
+          				s_disc_autoboot_menu.store(false, std::memory_order_release);
+          				s_current_main_window = MainWindowType::Exit;
+          				DoRequestExit();
+          			}
+          			else if (ImGui::IsKeyPressed(ImGuiKey_GamepadBack, false) || ImGui::IsKeyPressed(ImGuiKey_F1, false))
+          			{
+          				s_crow_disc_retry.store(false, std::memory_order_release);
+          				s_disc_autoboot_menu.store(false, std::memory_order_release);
+          				SwitchToSettings();
+          				QueueResetFocus(FocusResetType::WindowChanged);
+          			}
+          			else if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false) || ImGui::IsKeyPressed(ImGuiKey_Enter, false))
+          			{
+          				s_crow_disc_retry.store(true, std::memory_order_release);
+          			}
+          		}
+          	}
+          	EndFullscreenWindow();
+          	const auto glyphs = GetGamepadGlyphs();
+          	SetFullscreenFooterText(std::array{
+          		std::make_pair(glyphs.south, FSUI_VSTR("Start Disc")),
+          		std::make_pair(glyphs.select, FSUI_VSTR("Settings")),
+          		std::make_pair(glyphs.east, FSUI_VSTR("Exit")),
+          	});
+          #endif
+          }
+          
+          ''')
+          # Exit window should never reveal the old tiles while the quit request is pending.
+          replace_between(ui,'void FullscreenUI::DrawExitWindow()\n{','static void DrawShadowedText(','''void FullscreenUI::DrawExitWindow()
+          {
+          	// Keep a clean dark screen during the host's asynchronous exit request.
+          	const ImVec2 display = ImGui::GetIO().DisplaySize;
+          	BeginFullscreenWindow(ImVec2(0, 0), display, "crow_exit", ImVec4(0.035f, 0.043f, 0.055f, 1.0f));
+          	EndFullscreenWindow();
+          }
+          
+          ''')
+          # Replace the visible pause UI with exactly six actionable rows. Preserve original state selectors and guarded shutdown.
+          replace_between(ui,'void FullscreenUI::DrawPauseMenu(MainWindowType type)\n{','void FullscreenUI::InitializePlaceholderSaveStateListEntry(','''void FullscreenUI::DrawPauseMenu(MainWindowType type)
+          {
+          	(void)type;
+          #if defined(WINRT_XBOX)
+          	const ImVec2 display = ImGui::GetIO().DisplaySize;
+          	ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), display, IM_COL32(0, 0, 0, 145));
+          	const ImVec2 size = LayoutScale(580.0f, 440.0f);
+          	const ImVec2 pos((display.x - size.x) * 0.5f, (display.y - size.y) * 0.5f);
+          	if (BeginFullscreenWindow(pos, size, "crow_pause", ImVec4(0.045f, 0.055f, 0.07f, 0.98f), LayoutScale(12.0f), ImVec2(12.0f, 12.0f)))
+          	{
+          		const bool focused = ResetFocusHere();
+          		BeginMenuButtons(6, 0.5f, LAYOUT_MENU_BUTTON_X_PADDING, LAYOUT_MENU_BUTTON_Y_PADDING, LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY);
+          		const bool can_save = s_current_disc_crc != 0;
+          		const bool can_load = can_save && !Achievements::IsHardcoreModeActive();
+          		if (focused) ImGui::SetFocusID(ImGui::GetID("Resume Game"), ImGui::GetCurrentWindow());
+          		const bool no_dialog = !AreAnyDialogsOpen() && !ImGuiFullscreen::IsMessageBoxDialogOpen() && !ImGuiFullscreen::IsInputDialogOpen();
+          		if (ActiveButton("Resume Game", false) || (no_dialog && WantsToCloseMenu()))
+          			ClosePauseMenu();
+          		if (ActiveButton("Save State", false, can_save))
+          		{
+          			if (OpenSaveStateSelector(false)) s_current_main_window = MainWindowType::None;
+          		}
+          		if (ActiveButton("Load State", false, can_load))
+          		{
+          			if (OpenSaveStateSelector(true)) s_current_main_window = MainWindowType::None;
+          		}
+          		{
+          			auto lock = Host::GetSettingsLock();
+          			DrawCrowProfileAndMetrics(GetEditingSettingsInterface(false));
+          		}
+          		if (ActiveButton("Exit Game", false))
+          			OpenConfirmMessageDialog("Exit Game?", "Return to the disc screen? Save your progress first.", [](bool confirmed) {
+          				if (confirmed) RequestShutdown(false);
+          			});
+          		EndMenuButtons();
+          	}
+          	EndFullscreenWindow();
+          	const auto glyphs = GetGamepadGlyphs();
+          	SetFullscreenFooterText(std::array{
+          		std::make_pair(glyphs.dpad_ud, FSUI_VSTR("Navigate")),
+          		std::make_pair(glyphs.south, FSUI_VSTR("Select")),
+          		std::make_pair(glyphs.east, FSUI_VSTR("Resume")),
+          	});
+          #endif
+          }
+          
+          ''')
+          # Replace only user-visible branding, preserve existing third-party attribution and license files.
+          change('pcsx2-uwp/Package.appxmanifest','Description="XBSX2 (PlayStation 2 emulator by SternXD, based on PCSX2) built for Game Vault: plays from any USB drive and from the console\'s disc drive"','Description="CrowPS2: disc-first Xbox interface based on XBSX2, Game Vault and PCSX2"')
+          # Metrics default off before first menu initialization; profile switches no longer override them.
+          for key in ('OsdShowSpeed','OsdShowFPS','OsdShowCPU'):
+              change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
+          # App tile name and icon match the disc-first interface, without adding external assets/dependencies.
+          change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
+          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.0.0"')
+          import struct, zlib, math
+          
+          def png_chunk(kind, data):
+              return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data)&0xffffffff)
+          
+          def disc_png(path, transparent=False):
+              original=path.read_bytes()
+              assert original[:8]==bytes.fromhex('89504e470d0a1a0a')
+              w,h=struct.unpack('>II',original[16:24])
+              radius=min(w,h)*0.31
+              cx=(w-1)*0.5; cy=(h-1)*0.5
+              bg=(9,11,14,0 if transparent else 255)
+              fg=(222,226,232,255)
+              muted=(85,96,111,255)
+              stroke=max(1.15, radius*0.065)
+              def coverage(distance, r, half):
+                  return max(0.0,min(1.0,half+0.5-abs(distance-r)))
+              rows=bytearray()
+              for y in range(h):
+                  rows.append(0)
+                  for x in range(w):
+                      d=math.hypot(x-cx,y-cy)
+                      outer=coverage(d,radius,stroke/2)
+                      inner=coverage(d,radius*0.31,stroke/2)
+                      center=max(0.0,min(1.0,radius*0.12+0.5-d))
+                      faint=coverage(d,radius*0.78,max(0.6,stroke*0.24))
+                      alpha=max(outer,inner,center)
+                      color=fg if alpha>=faint else muted
+                      alpha=max(alpha,faint)
+                      if transparent:
+                          rows.extend((*color[:3],round(alpha*255)))
+                      else:
+                          rows.extend(tuple(round(bg[i]+(color[i]-bg[i])*alpha) for i in range(3))+(255,))
+              header=struct.pack('>IIBBBBB',w,h,8,6,0,0,0)
+              path.write_bytes(bytes.fromhex('89504e470d0a1a0a')+png_chunk(b'IHDR',header)+png_chunk(b'IDAT',zlib.compress(rows,9))+png_chunk(b'IEND',b''))
+          
+          for path in Path('pcsx2-uwp/Assets').glob('*.png'):
+              if 'backup' in path.name: continue
+              disc_png(path, transparent=('unplated' in path.name or 'LockScreen' in path.name))
+          print('CrowPS2 UX patch applied')
+          PYTHON
+          git diff --check
+          git diff --stat
       - name: Cache UWP dependencies
         uses: actions/cache@v4
         with:
@@ -1085,14 +1440,14 @@ jobs:
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' @('PCSX2_qt.sln','/m','/v:m','/p:PlatformToolset=v143','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true')
           # Generate a new local signing certificate; never use the upstream developer's key.
-          $subject = 'CN=XBSX2-SSE4-V6-LocalTest'
+          $subject = 'CN=CrowPS2-V1-LocalTest'
           $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } | Sort-Object NotAfter -Descending | Select-Object -First 1
           if (-not $cert) {
               $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
           }
           $out = Join-Path $env:GITHUB_WORKSPACE 'SSE4-AppPackages'
           New-Item -ItemType Directory -Force $out | Out-Null
-          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'XBSX2-SSE4-V6-LocalTest.cer') | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V1-LocalTest.cer') | Out-Null
           $pw = [Guid]::NewGuid().ToString('N')
           $secure = ConvertTo-SecureString $pw -AsPlainText -Force
           $pfx = Join-Path $env:TEMP ('XBSX2-SSE4-' + [Guid]::NewGuid().ToString('N') + '.pfx')
@@ -1108,7 +1463,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: XBSX2-GameVault-SSE4-V6-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}
+          name: CrowPS2-V1-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
