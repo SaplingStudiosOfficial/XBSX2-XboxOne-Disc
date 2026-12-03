@@ -1,4 +1,4 @@
-name: Build CrowPS2 V6.6.1 Adaptive EE (Xbox One SSE4)
+name: Build CrowPS2 V6.7 EE Recompiler Repair (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -63,10 +63,178 @@ on:
         type: choice
         options: [optimized, stock]
         default: optimized
+      ee_jit:
+        description: 'repaired = address encoding fixes only; compact-imm = experimental EE immediate arithmetic; stock = unchanged emitter'
+        type: choice
+        options: [repaired, compact-imm, stock]
+        default: repaired
 permissions:
   contents: read
 jobs:
+  emitter-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact Game Vault source revision
+        uses: actions/checkout@v5
+        with:
+          repository: skitzellez/XBSX2-GameVault
+          ref: 3720b70c98886e2732325d29e017652f056bac52
+          persist-credentials: false
+      - name: Repair extended-register addressing and optionally compact EE immediate arithmetic
+        shell: bash
+        env:
+          CROW_EE_JIT: ${{ inputs.ee_jit }}
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          import os
+
+          def change(file, old, new):
+              p=Path(file); d=p.read_bytes(); nl=b'\r\n' if b'\r\n' in d else b'\n'
+              a=old.encode().replace(b'\n',nl); b=new.encode().replace(b'\n',nl)
+              assert d.count(a)==1,(file,old[:100],d.count(a))
+              p.write_bytes(d.replace(a,b))
+
+          mode=os.environ.get('CROW_EE_JIT','repaired')
+          assert mode in ('stock','repaired','compact-imm')
+          if mode!='stock':
+              f='common/emitter/x86emitter.cpp'
+              # A single reduced register is in Index, but REX.B (not REX.X) extends it.
+              # Keep NeedsSibMagic unchanged: all REX/VEX helpers already choose B correctly.
+              # Encode R12 with an explicit no-index SIB byte, and R13 with disp8=0.
+              change(f, '''				if (info.Index == rbp && displacement_size == 0)
+          					displacement_size = 1; // forces [ebp] to be encoded as [ebp+0]!
+
+          				ModRM(displacement_size, regfield, info.Index.Id & 7);''', '''				const uint base = info.Index.Id & 7;
+          				if (base == ModRm_UseDisp32 && displacement_size == 0)
+          					displacement_size = 1; // RBP and R13 require an explicit zero displacement.
+
+          				ModRM(displacement_size, regfield, base);
+          				if (base == ModRm_UseSib)
+          					SibSB(0, Sib_EIZ, base); // R12: REX.B selects the base, no index.''')
+              change(f, 'SibSB(info.Scale, info.Index.Id, Sib_UseDisp32);', 'SibSB(info.Scale, info.Index.Id & 7, Sib_UseDisp32);')
+              change(f, '''				if (info.Base == rbp && displacement_size == 0)
+          					displacement_size = 1; // forces [ebp] to be encoded as [ebp+0]!''', '''				if ((info.Base.Id & 7) == Sib_UseDisp32 && displacement_size == 0)
+          					displacement_size = 1; // RBP/R13 as SIB base also need disp8=0.''')
+              # Add exact-byte regressions to the upstream test suite, not just a formula test.
+              test='tests/ctest/common/x86emitter/codegen_tests_main.cpp'
+              change(test,'TEST(CodegenTests, LEATest)\n{','''TEST(CodegenTests, CrowExtendedAddressTest)
+          {
+          	CODEGEN_TEST(xMOV(eax, ptr32[r12]), "41 8b 04 24");
+          	CODEGEN_TEST(xMOV(eax, ptr32[r13]), "41 8b 45 00");
+          	CODEGEN_TEST(xLEA(r13d, ptr[r12+1], true), "45 8d 6c 24 01");
+          	CODEGEN_TEST(xMOV(eax, ptr32[r12*2+0x12345678]), "42 8b 04 65 78 56 34 12");
+          	CODEGEN_TEST(xMOV(eax, ptr32[r12*2+r13]), "43 8b 44 65 00");
+          }
+
+          TEST(CodegenTests, LEATest)
+          {''')
+          if mode=='compact-imm':
+              # Deliberately limited to two existing EE immediate arithmetic paths.
+              # Keep source-memory, same-register, zero-immediate, sign-extension and flags
+              # handling unchanged. No original V6 binary add, shift, AND or IOP patches.
+              f='pcsx2/x86/ix86-32/iR5900AritImm.cpp'
+              change(f, '\trecMoveStoT(info);\n\txADD(xRegister32(EEREC_T), _Imm_);\n\txMOVSX(xRegister64(EEREC_T), xRegister32(EEREC_T));', '''	if (_Imm_ != 0 && (info & PROCESS_EE_S) && EEREC_T != EEREC_S)
+          		xLEA(xRegister32(EEREC_T), ptr[xAddressReg(EEREC_S) + static_cast<sptr>(_Imm_)], true);
+          	else
+          	{
+          		recMoveStoT(info);
+          		xADD(xRegister32(EEREC_T), _Imm_);
+          	}
+          	xMOVSX(xRegister64(EEREC_T), xRegister32(EEREC_T));''')
+              change(f, '\trecMoveStoT64(info);\n\txADD(xRegister64(EEREC_T), _Imm_);', '''	if (_Imm_ != 0 && (info & PROCESS_EE_S) && EEREC_T != EEREC_S)
+          		xLEA(xRegister64(EEREC_T), ptr[xAddressReg(EEREC_S) + static_cast<sptr>(_Imm_)], true);
+          	else
+          	{
+          		recMoveStoT64(info);
+          		xADD(xRegister64(EEREC_T), _Imm_);
+          	}''')
+          print('CrowPS2 V6.7 emitter mode:',mode)
+          PYTHON
+          git diff --check
+      - name: Execute generated SSE4-baseline x64 machine code
+        if: inputs.ee_jit != 'stock'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/crow-emitter-regression.cpp <<'CPP'
+          #include "common/emitter/x86emitter.h"
+          #include <array>
+          #include <bit>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <initializer_list>
+          #include <sys/mman.h>
+          using namespace x86Emitter;
+          void pxOnAssertFail(const char* f,int l,const char* fn,const char* msg) { std::fprintf(stderr,"%s:%d %s: %s\n",f,l,fn,msg); std::abort(); }
+          static unsigned byte_cases=0, exec_cases=0;
+          static void expect(const unsigned char* buf, std::initializer_list<unsigned char> bytes) {
+              if (static_cast<size_t>(xGetPtr()-buf)!=bytes.size() || std::memcmp(buf,bytes.begin(),bytes.size())) {
+                  std::fprintf(stderr,"Unexpected emitted bytes: "); for(auto p=buf;p<xGetPtr();++p) std::fprintf(stderr,"%02x ",*p); std::abort();
+              }
+              ++byte_cases;
+          }
+          int main() {
+              unsigned char buf[128];
+              xSetPtr(buf); xMOV(eax,ptr32[r12]); expect(buf,{0x41,0x8b,0x04,0x24});
+              xSetPtr(buf); xMOV(eax,ptr32[r13]); expect(buf,{0x41,0x8b,0x45,0});
+              xSetPtr(buf); xLEA(r13d,ptr[r12+1],true); xMOVSX(r13,r13d); expect(buf,{0x45,0x8d,0x6c,0x24,1,0x4d,0x63,0xed});
+              xSetPtr(buf); xMOV(eax,ptr32[r12*2+0x12345678]); expect(buf,{0x42,0x8b,0x04,0x65,0x78,0x56,0x34,0x12});
+              xSetPtr(buf); xMOV(eax,ptr32[r12*2+r13]); expect(buf,{0x43,0x8b,0x44,0x65,0});
+              xSetPtr(buf); xMOV(eax,ptr32[rsp]); expect(buf,{0x8b,0x04,0x24});
+              xSetPtr(buf); xMOV(eax,ptr32[rbp]); expect(buf,{0x8b,0x45,0});
+              // Real generated instructions, executed on x86-64 Linux. Save all SysV
+              // nonvolatile registers, never allocate RSP, and return through RAX.
+              auto* mem=static_cast<unsigned char*>(mmap(nullptr,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
+              if(mem==MAP_FAILED) return 2;
+              using Fn=uint64_t(*)(uint64_t);
+              const std::array<int,9> disps{-32768,-129,-128,-1,1,127,128,256,32767};
+              const std::array<uint64_t,9> edges{0,1,0x7fffffff,0x80000000,0xffffffff,0x100000000,0x7fffffffffffffffULL,0x8000000000000000ULL,~0ULL};
+              uint64_t seed=0x123456789abcdefULL;
+              for(int s=0;s<16;++s) for(int d=0;d<16;++d) {
+                  if(s==4||d==4||s==d) continue;
+                  for(int disp:disps) for(bool wide:{false,true}) {
+                      if(mprotect(mem,4096,PROT_READ|PROT_WRITE)) return 3;
+                      xSetPtr(mem);
+                      // push rbx, rbp, r12-r15; raw bytes for harness only.
+                      for(unsigned char b: {0x53,0x55,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57}) xWrite8(b);
+                      xMOV(xRegister64(s),rdi);
+                      if(wide) xLEA(xRegister64(d),ptr[xAddressReg(s)+static_cast<sptr>(disp)],true);
+                      else {xLEA(xRegister32(d),ptr[xAddressReg(s)+static_cast<sptr>(disp)],true); xMOVSX(xRegister64(d),xRegister32(d));}
+                      xMOV(rax,xRegister64(d));
+                      for(unsigned char b: {0x41,0x5f,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5d,0x5b,0xc3}) xWrite8(b);
+                      if(mprotect(mem,4096,PROT_READ|PROT_EXEC)) return 4;
+                      auto fn=reinterpret_cast<Fn>(mem);
+                      for(int j=0;j<25;++j) {
+                          seed^=seed<<13; seed^=seed>>7; seed^=seed<<17;
+                          uint64_t val=j<static_cast<int>(edges.size())?edges[j]:seed;
+                          uint64_t sum=val+static_cast<uint64_t>(static_cast<int64_t>(disp));
+                          uint64_t expected=wide?sum:static_cast<uint64_t>(static_cast<int64_t>(std::bit_cast<int32_t>(static_cast<uint32_t>(sum))));
+                          if(fn(val)!=expected) {std::fprintf(stderr,"execution mismatch s=%d d=%d disp=%d wide=%d\n",s,d,disp,wide); return 5;}
+                          ++exec_cases;
+                      }
+                  }
+              }
+              munmap(mem,4096);
+              std::printf("PASS: %u exact-byte checks and %u native arithmetic executions\n",byte_cases,exec_cases);
+          }
+          CPP
+          CXX=clang++
+          if ! command -v "$CXX" >/dev/null; then CXX=g++; fi
+          "$CXX" --version
+          flags=(-std=c++20 -O2 -msse4.1 -mno-avx -ffunction-sections -fdata-sections -I.)
+          for f in x86emitter movs groups; do
+            "$CXX" "${flags[@]}" -c "common/emitter/$f.cpp" -o "/tmp/crow-$f.o"
+          done
+          "$CXX" "${flags[@]}" /tmp/crow-emitter-regression.cpp /tmp/crow-x86emitter.o /tmp/crow-movs.o /tmp/crow-groups.o -Wl,--gc-sections -o /tmp/crow-emitter-regression
+          /tmp/crow-emitter-regression
+      - name: Stock emitter control notice
+        if: inputs.ee_jit == 'stock'
+        run: echo 'Stock control selected; known extended-address regression tests intentionally skipped.'
   build:
+    needs: emitter-tests
     runs-on: windows-2022
     timeout-minutes: 120
     steps:
@@ -94,8 +262,8 @@ jobs:
            	<Identity
           -	  Name="GamerDad.XBSX2ForGameVault"
           -	  Publisher="CN=GamerDad"
-          +	  Name="LocalTest.CrowPS2V661"
-          +	  Publisher="CN=CrowPS2-V661-LocalTest"
+          +	  Name="LocalTest.CrowPS2V67"
+          +	  Publisher="CN=CrowPS2-V67-LocalTest"
            	  Version="2.0.9.23" />
            
            	<Properties>
@@ -1517,7 +1685,7 @@ jobs:
               change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
           # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
           change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.6.1"')
+          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.7.0"')
           import base64, io
           from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
           
@@ -2948,7 +3116,79 @@ jobs:
           print('CrowPS2 V6.6.1 optional adaptive EE patch applied')
           PYTHON
           git diff --check
-      - name: Configure Jaguar hybrid compiler (stock JIT retained)
+      - name: Repair extended-register addressing and optionally compact EE immediate arithmetic
+        shell: bash
+        env:
+          CROW_EE_JIT: ${{ inputs.ee_jit }}
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          import os
+
+          def change(file, old, new):
+              p=Path(file); d=p.read_bytes(); nl=b'\r\n' if b'\r\n' in d else b'\n'
+              a=old.encode().replace(b'\n',nl); b=new.encode().replace(b'\n',nl)
+              assert d.count(a)==1,(file,old[:100],d.count(a))
+              p.write_bytes(d.replace(a,b))
+
+          mode=os.environ.get('CROW_EE_JIT','repaired')
+          assert mode in ('stock','repaired','compact-imm')
+          if mode!='stock':
+              f='common/emitter/x86emitter.cpp'
+              # A single reduced register is in Index, but REX.B (not REX.X) extends it.
+              # Keep NeedsSibMagic unchanged: all REX/VEX helpers already choose B correctly.
+              # Encode R12 with an explicit no-index SIB byte, and R13 with disp8=0.
+              change(f, '''				if (info.Index == rbp && displacement_size == 0)
+          					displacement_size = 1; // forces [ebp] to be encoded as [ebp+0]!
+
+          				ModRM(displacement_size, regfield, info.Index.Id & 7);''', '''				const uint base = info.Index.Id & 7;
+          				if (base == ModRm_UseDisp32 && displacement_size == 0)
+          					displacement_size = 1; // RBP and R13 require an explicit zero displacement.
+
+          				ModRM(displacement_size, regfield, base);
+          				if (base == ModRm_UseSib)
+          					SibSB(0, Sib_EIZ, base); // R12: REX.B selects the base, no index.''')
+              change(f, 'SibSB(info.Scale, info.Index.Id, Sib_UseDisp32);', 'SibSB(info.Scale, info.Index.Id & 7, Sib_UseDisp32);')
+              change(f, '''				if (info.Base == rbp && displacement_size == 0)
+          					displacement_size = 1; // forces [ebp] to be encoded as [ebp+0]!''', '''				if ((info.Base.Id & 7) == Sib_UseDisp32 && displacement_size == 0)
+          					displacement_size = 1; // RBP/R13 as SIB base also need disp8=0.''')
+              # Add exact-byte regressions to the upstream test suite, not just a formula test.
+              test='tests/ctest/common/x86emitter/codegen_tests_main.cpp'
+              change(test,'TEST(CodegenTests, LEATest)\n{','''TEST(CodegenTests, CrowExtendedAddressTest)
+          {
+          	CODEGEN_TEST(xMOV(eax, ptr32[r12]), "41 8b 04 24");
+          	CODEGEN_TEST(xMOV(eax, ptr32[r13]), "41 8b 45 00");
+          	CODEGEN_TEST(xLEA(r13d, ptr[r12+1], true), "45 8d 6c 24 01");
+          	CODEGEN_TEST(xMOV(eax, ptr32[r12*2+0x12345678]), "42 8b 04 65 78 56 34 12");
+          	CODEGEN_TEST(xMOV(eax, ptr32[r12*2+r13]), "43 8b 44 65 00");
+          }
+
+          TEST(CodegenTests, LEATest)
+          {''')
+          if mode=='compact-imm':
+              # Deliberately limited to two existing EE immediate arithmetic paths.
+              # Keep source-memory, same-register, zero-immediate, sign-extension and flags
+              # handling unchanged. No original V6 binary add, shift, AND or IOP patches.
+              f='pcsx2/x86/ix86-32/iR5900AritImm.cpp'
+              change(f, '\trecMoveStoT(info);\n\txADD(xRegister32(EEREC_T), _Imm_);\n\txMOVSX(xRegister64(EEREC_T), xRegister32(EEREC_T));', '''	if (_Imm_ != 0 && (info & PROCESS_EE_S) && EEREC_T != EEREC_S)
+          		xLEA(xRegister32(EEREC_T), ptr[xAddressReg(EEREC_S) + static_cast<sptr>(_Imm_)], true);
+          	else
+          	{
+          		recMoveStoT(info);
+          		xADD(xRegister32(EEREC_T), _Imm_);
+          	}
+          	xMOVSX(xRegister64(EEREC_T), xRegister32(EEREC_T));''')
+              change(f, '\trecMoveStoT64(info);\n\txADD(xRegister64(EEREC_T), _Imm_);', '''	if (_Imm_ != 0 && (info & PROCESS_EE_S) && EEREC_T != EEREC_S)
+          		xLEA(xRegister64(EEREC_T), ptr[xAddressReg(EEREC_S) + static_cast<sptr>(_Imm_)], true);
+          	else
+          	{
+          		recMoveStoT64(info);
+          		xADD(xRegister64(EEREC_T), _Imm_);
+          	}''')
+          print('CrowPS2 V6.7 emitter mode:',mode)
+          PYTHON
+          git diff --check
+      - name: Configure Jaguar hybrid compiler
         if: inputs.compiler != 'msvc'
         shell: bash
         env:
@@ -3057,7 +3297,7 @@ jobs:
               if (-not $env:CROW_LLVM_DIR) { throw 'Missing verified LLVM installation path.' }
               $toolArgs = @('/p:DefaultPlatformToolset=v143','/p:WholeProgramOptimization=false',"/p:LLVMInstallDir=$($env:CROW_LLVM_DIR.TrimEnd('\'))/")
           } elseif ($env:CROW_COMPILER -ne 'msvc') { throw 'Unknown compiler mode.' }
-          Write-Host "CrowPS2 V6.6.1: $env:CROW_COMPILER / Release / x64"
+          Write-Host "CrowPS2 V6.7: $env:CROW_COMPILER / Release / x64"
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' (@('PCSX2_qt.sln','/m','/v:m','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true',"/flp:logfile=$diag\restore-errors.txt;errorsonly") + $toolArgs)
           # Inspect evaluated toolsets before committing to a full compilation.
@@ -3072,14 +3312,14 @@ jobs:
               }
           }
           # Generate a new local signing certificate; never use the upstream developer's key.
-          $subject = 'CN=CrowPS2-V661-LocalTest'
+          $subject = 'CN=CrowPS2-V67-LocalTest'
           $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } | Sort-Object NotAfter -Descending | Select-Object -First 1
           if (-not $cert) {
               $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
           }
           $out = Join-Path $env:GITHUB_WORKSPACE 'SSE4-AppPackages'
           New-Item -ItemType Directory -Force $out | Out-Null
-          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V661-LocalTest.cer') | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V67-LocalTest.cer') | Out-Null
           $pw = [Guid]::NewGuid().ToString('N')
           $secure = ConvertTo-SecureString $pw -AsPlainText -Force
           $pfx = Join-Path $env:TEMP ('XBSX2-SSE4-' + [Guid]::NewGuid().ToString('N') + '.pfx')
@@ -3097,13 +3337,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.6.1-build-diagnostics-${{ github.run_id }}
+          name: CrowPS2-V6.7-build-diagnostics-${{ github.run_id }}
           path: CrowBuildDiagnostics/
           if-no-files-found: ignore
       - name: Upload matching executable and debugging symbols
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.6.1-debug-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
+          name: CrowPS2-V6.7-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
           path: |
             build/lib-*/pcsx2-uwp*.exe
             build/lib-*/pcsx2-uwp*.pdb
@@ -3113,7 +3353,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.6.1-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
+          name: CrowPS2-V6.7-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
