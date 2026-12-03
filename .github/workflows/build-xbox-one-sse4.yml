@@ -1,4 +1,4 @@
-name: Build CrowPS2 V6.17 EE and IOP Slice Fast Paths (Xbox One SSE4)
+name: Build CrowPS2 V6.18 EE DMA Fast Paths (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -59,10 +59,10 @@ on:
         options: [packed, stock]
         default: packed
       ee_cpu:
-        description: "slice-fast adds a lean Win64 IOP entry frame; event-fast is the v6.15 control"
+        description: "dma-fast shortens common DMA passes; slice-fast is the v6.17 control"
         type: choice
-        options: [slice-fast, event-fast, optimized, stock]
-        default: slice-fast
+        options: [dma-fast, slice-fast, event-fast, optimized, stock]
+        default: dma-fast
       ee_jit:
         description: 'ee-fast adds jump writeback elision and compact SLTI/SLTIU to V6.13; delay-link = V6.13 control'
         type: choice
@@ -2538,7 +2538,7 @@ jobs:
               change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
           # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
           change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.17.0"')
+          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.18.0"')
           import base64, io
           from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
           
@@ -3823,8 +3823,8 @@ jobs:
               p.write_bytes(d.replace(a,b))
           
           mode=os.environ.get('CROW_EE_CPU','optimized')
-          assert mode in ('slice-fast','event-fast','optimized','stock')
-          if mode in ('slice-fast','event-fast','optimized'):
+          assert mode in ('dma-fast','slice-fast','event-fast','optimized','stock')
+          if mode in ('dma-fast','slice-fast','event-fast','optimized'):
               # Preserve the original float conversion/truncation and PS1 clock fallback.
               # PS2's normal clock ratio is exactly 8, so avoid a runtime FP division.
               for f in ('pcsx2/R5900.cpp','pcsx2/R3000A.cpp'):
@@ -3867,10 +3867,11 @@ jobs:
           PYTHON
           git diff --check
       - name: Apply V6.15 EE and IOP event fast paths
-        if: inputs.ee_cpu == 'event-fast' || inputs.ee_cpu == 'slice-fast'
+        if: inputs.ee_cpu == 'event-fast' || inputs.ee_cpu == 'slice-fast' || inputs.ee_cpu == 'dma-fast'
         shell: bash
         env:
           EE_PROFILE: ${{ inputs.ee_profile }}
+          EE_CPU: ${{ inputs.ee_cpu }}
         run: |
           python - <<'PYTHON'
           from pathlib import Path
@@ -3972,6 +3973,28 @@ jobs:
           \tConsole.WriteLn(fmt::format("Crow CPU sample: fast deferrals over {:.1f}s (estimated): EE {}, IOP {}",
           \t\tseconds, eeDeferrals * 64, iopDeferrals * 64));
           \tfor (unsigned i=0; i<CrowEEProfile::Count; ++i)''')
+          if os.environ.get('EE_CPU') == 'dma-fast':
+              change(ee, '\t\tTESTINT(VU_MTVU_BUSY, MTVUInterrupt);', '''\t\t// A single pending channel can enter its original position in the pass.
+          \t\tswitch (cpuRegs.interrupt)
+          \t\t{
+          \t\t\tcase 1u << DMAC_VIF1: goto scan_vif1;
+          \t\t\tcase 1u << DMAC_GIF: goto scan_gif;
+          \t\t\tcase 1u << IPU_PROCESS: goto scan_ipu;
+          \t\t}
+          \t\tTESTINT(VU_MTVU_BUSY, MTVUInterrupt);''')
+              for channel, handler, label in (
+                  ('DMAC_VIF1', 'vif1Interrupt', 'vif1'),
+                  ('DMAC_GIF', 'gifInterrupt', 'gif'),
+                  ('IPU_PROCESS', 'ipuCMDProcess', 'ipu'),
+              ):
+                  call = f'TESTINT({channel}, {handler});'
+                  indent = '\t\t\t' if label == 'ipu' else '\t\t'
+                  change(ee, indent + call, f'\tscan_{label}:\n{indent}{call}\n'
+                      f'{indent}if ((cpuRegs.interrupt & ~(1u << {channel})) == 0)\n'
+                      f'{indent}\tgoto finish_pass;')
+              # Always evaluate INT_REQ_LOOP, including when the same channel
+              # reschedules itself at the current cycle.
+              change(ee, '\t\tif (eeRunInterruptScan == INT_REQ_LOOP)', '\tfinish_pass:\n\t\tif (eeRunInterruptScan == INT_REQ_LOOP)')
           print('V6.15: EE and IOP future interrupt deferrals and masked IOP poll fast path')
           PYTHON
           git diff --check
@@ -4236,7 +4259,7 @@ jobs:
       - *ee_patch_5
       - *ee_patch_6
       - name: Apply V6.17 lean Win64 IOP entry frame
-        if: inputs.ee_cpu == 'slice-fast'
+        if: inputs.ee_cpu == 'slice-fast' || inputs.ee_cpu == 'dma-fast'
         shell: bash
         run: |
           python - <<'PYTHON'
@@ -4397,7 +4420,7 @@ jobs:
               if (-not $env:CROW_LLVM_DIR) { throw 'Missing verified LLVM installation path.' }
               $toolArgs = @('/p:DefaultPlatformToolset=v143','/p:WholeProgramOptimization=false',"/p:LLVMInstallDir=$($env:CROW_LLVM_DIR.TrimEnd('\'))/")
           } elseif ($env:CROW_COMPILER -ne 'msvc') { throw 'Unknown compiler mode.' }
-          Write-Host "CrowPS2 V6.17: $env:CROW_COMPILER / Release / x64"
+          Write-Host "CrowPS2 V6.18: $env:CROW_COMPILER / Release / x64"
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' (@('PCSX2_qt.sln','/m','/v:m','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true',"/flp:logfile=$diag\restore-errors.txt;errorsonly") + $toolArgs)
           # Inspect evaluated toolsets before committing to a full compilation.
@@ -4437,13 +4460,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.17-build-diagnostics-${{ github.run_id }}
+          name: CrowPS2-V6.18-build-diagnostics-${{ github.run_id }}
           path: CrowBuildDiagnostics/
           if-no-files-found: ignore
       - name: Upload matching executable and debugging symbols
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.17-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
+          name: CrowPS2-V6.18-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
           path: |
             build/lib-*/pcsx2-uwp*.exe
             build/lib-*/pcsx2-uwp*.pdb
@@ -4453,7 +4476,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.17-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
+          name: CrowPS2-V6.18-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
