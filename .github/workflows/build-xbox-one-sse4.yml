@@ -1,7 +1,12 @@
-name: Build CrowPS2 V6.2 Disc Recovery (Xbox One SSE4)
+name: Build CrowPS2 V6.4 Jaguar Compiler (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
+      compiler:
+        description: 'Experimental Clang Jaguar tuning; clang-generic control; msvc V6.1 compiler fallback'
+        type: choice
+        options: [clang-jaguar, clang-generic, msvc]
+        default: clang-jaguar
       cpu_tuning:
         description: 'Compiler target tuning (AMD64 recommended for test; blend for comparison)'
         type: choice
@@ -23,6 +28,11 @@ on:
           - "off"
           - "on"
         default: "off"
+      disc_prefetch:
+        description: 'Adaptive DVD read-ahead or V2 fixed read-ahead'
+        type: choice
+        options: [adaptive, fixed]
+        default: adaptive
       dx12_upload:
         description: 'DX12 constant buffer placement; auto recommended, direct experimental'
         type: choice
@@ -74,8 +84,8 @@ jobs:
            	<Identity
           -	  Name="GamerDad.XBSX2ForGameVault"
           -	  Publisher="CN=GamerDad"
-          +	  Name="LocalTest.CrowPS2V62"
-          +	  Publisher="CN=CrowPS2-V62-LocalTest"
+          +	  Name="LocalTest.CrowPS2V64"
+          +	  Publisher="CN=CrowPS2-V64-LocalTest"
            	  Version="2.0.9.23" />
            
            	<Properties>
@@ -100,7 +110,7 @@ jobs:
            				<uap:Extension Category="windows.protocol">
            					<!-- its own link name, so it never competes with the original XBSX2 for "xbsx2:" -->
           -					<uap:Protocol Name="gamevault-xbsx2" />
-          +					<uap:Protocol Name="crowps2-v41" />
+          +					<uap:Protocol Name="crowps2-v64" />
            				</uap:Extension>
            			</Extensions>
            
@@ -1497,7 +1507,7 @@ jobs:
               change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
           # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
           change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.2.0"')
+          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.4.0"')
           import base64, io
           from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
           
@@ -1630,7 +1640,7 @@ jobs:
       - name: Apply CrowPS2 V3.1 engine and performance experiments
         shell: bash
         env:
-          DISC_PREFETCH: fixed
+          DISC_PREFETCH: ${{ inputs.disc_prefetch }}
           DX12_UPLOAD: ${{ inputs.dx12_upload }}
         run: |
           python - <<'PYTHON'
@@ -2698,27 +2708,61 @@ jobs:
           print('V6.1 recovery: stock JIT; CPU graphics pipeline: '+pipe)
           PYTHON
           git diff --check
-      - name: Restore original Game Vault optical reader and add boot diagnostics
+      - name: Select non-AVX Clang tuning (stock V6.1 JIT)
+        if: inputs.compiler != 'msvc'
         shell: bash
+        env:
+          CROW_COMPILER: ${{ inputs.compiler }}
         run: |
-          git restore --source=HEAD --worktree -- pcsx2/CDVD/CDVDdiscThread.cpp pcsx2/CDVD/CDVDdiscReader.cpp
-          git diff --exit-code -- pcsx2/CDVD/CDVDdiscThread.cpp
           python - <<'PYTHON'
           from pathlib import Path
-          def change(file, old, new):
-              p=Path(file); data=p.read_bytes(); nl=b'\r\n' if b'\r\n' in data else b'\n'
-              a=old.encode().replace(b'\n',nl); b=new.encode().replace(b'\n',nl)
-              assert data.count(a)==1,(file,old,data.count(a))
-              p.write_bytes(data.replace(a,b))
-          reader='pcsx2/CDVD/CDVDdiscReader.cpp'
-          change(reader, '\t//setup threading manager\n\tcdvdStartThread();', '\tConsole.WriteLn("CrowPS2 disc recovery: open succeeded, sectors=%u, media=%d", src->GetSectorCount(), src->GetMediaType());\n\t//setup threading manager\n\tcdvdStartThread();')
-          change(reader, '\tcdvdRefreshData();\n\treturn true;', '\tcdvdRefreshData();\n\tConsole.WriteLn("CrowPS2 disc recovery: refreshed disc type=%d, tray=%d", curDiskType, curTrayStatus);\n\treturn true;')
-          host='pcsx2-uwp/src/UWPHost.cpp'
-          change(host, '\t\ttry { result = s_auto_disc_probe.get(); } catch (...) {}', '\t\ttry { result = s_auto_disc_probe.get(); } catch (...) {}\n\t\tstatic XboxDiscProbeResult last_logged = static_cast<XboxDiscProbeResult>(-1);\n\t\tif (result != last_logged)\n\t\t{\n\t\t\tConsole.WriteLn("CrowPS2 disc probe: %d (0=unknown, 1=no media, 2=ready, 3=other, 4=PS2)", static_cast<int>(result));\n\t\t\tlast_logged = result;\n\t\t}')
-          change(host, '\t\tif (!XboxAutoDiscEligible() || !FullscreenUI::ConsumeCrowDiscRetry()) return;', '\t\tif (!XboxAutoDiscEligible() || !FullscreenUI::ConsumeCrowDiscRetry()) return;\n\t\tConsole.WriteLn("CrowPS2 disc recovery: manual Start Disc requested");')
+          import os
+          import xml.etree.ElementTree as ET
+          mode = os.environ['CROW_COMPILER']
+          assert mode in ('clang-jaguar', 'clang-generic')
+          # Preserve upstream SSE4/Nehalem ISA and precise FP. Only scheduling changes.
+          # /clang: passes options through clang-cl's MSVC-compatible driver.
+          flags = ' /clang:-march=nehalem /clang:-mno-avx /clang:-mno-avx2 /clang:-mno-fma'
+          if mode == 'clang-jaguar':
+              flags += ' /clang:-mtune=btver2'
+          for file in ('common/vsprops/common.props', '3rdparty/3rdparty.props'):
+              p = Path(file)
+              data = p.read_bytes()
+              old = b' -march=nehalem %(AdditionalOptions)'
+              assert data.count(old) == 1, file
+              p.write_bytes(data.replace(old, (flags + ' %(AdditionalOptions)').encode()))
+              ET.parse(p)
+          print('V6.4 compiler-only experiment: ' + flags)
           PYTHON
           git diff --check
-          git diff -- pcsx2/CDVD/CDVDdiscReader.cpp
+      - name: Verify Clang toolchain and instruction-set baseline
+        if: inputs.compiler != 'msvc'
+        shell: powershell
+        env:
+          CROW_COMPILER: ${{ inputs.compiler }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset -property installationPath
+          if (-not $vs) { throw 'Visual Studio ClangCL MSBuild component is missing. Use compiler=msvc for the baseline.' }
+          $clang = Join-Path $vs 'VC\Tools\Llvm\x64\bin\clang-cl.exe'
+          if (-not (Test-Path $clang)) { $clang = Join-Path $vs 'VC\Tools\Llvm\bin\clang-cl.exe' }
+          if (-not (Test-Path $clang)) { throw 'Visual Studio clang-cl executable not found.' }
+          & $clang --version
+          if ($LASTEXITCODE -ne 0) { throw 'clang-cl version check failed.' }
+          $flags = @('/clang:-march=nehalem','/clang:-mno-avx','/clang:-mno-avx2','/clang:-mno-fma')
+          if ($env:CROW_COMPILER -eq 'clang-jaguar') { $flags += '/clang:-mtune=btver2' }
+          $probe = Join-Path $env:RUNNER_TEMP 'crow64-isa.c'
+          $obj = Join-Path $env:RUNNER_TEMP 'crow64-isa.obj'
+          @'
+          #if !defined(__SSE4_1__) || !defined(__SSE4_2__) || defined(__AVX__) || defined(__AVX2__) || defined(__FMA__) || defined(__BMI__) || defined(__BMI2__)
+          #error Unexpected instruction set
+          #endif
+          int crow_probe(int a, int b) { return a + b; }
+          '@ | Set-Content -Encoding ascii $probe
+          & $clang /nologo /c /O2 /clang:-Werror=unused-command-line-argument @flags "/Fo$obj" $probe
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $obj)) { throw 'Jaguar/SSE4 compile probe failed.' }
+          Write-Host 'Clang compiler and SSE4/non-AVX probe passed.'
       - name: Cache UWP dependencies
         uses: actions/cache@v4
         with:
@@ -2726,6 +2770,8 @@ jobs:
           key: uwp-sse4-windows-2022-${{ hashFiles('.github/workflows/scripts/uwp/build-dependencies-uwp.bat', '.github/workflows/scripts/common/*.patch') }}
       - name: Build and sign SSE4 package
         shell: powershell
+        env:
+          CROW_COMPILER: ${{ inputs.compiler }}
         run: |
           # Experimental local build. Run in a VS 2022 Developer PowerShell (x64).
           $ErrorActionPreference = 'Stop'
@@ -2742,23 +2788,30 @@ jobs:
               $env:DEBUG = '0'
               Run-Native 'cmd.exe' @('/c','.github\workflows\scripts\uwp\build-dependencies-uwp.bat')
           }
+          $configuration = 'Release'
+          $toolset = 'v143'
+          if ($env:CROW_COMPILER -in 'clang-jaguar','clang-generic') {
+              $configuration = 'Release Clang'
+              $toolset = 'ClangCL'
+          } elseif ($env:CROW_COMPILER -ne 'msvc') { throw 'Unknown compiler selection.' }
+          Write-Host "CrowPS2 V6.4: $configuration / $toolset / $env:CROW_COMPILER"
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
-          Run-Native 'msbuild.exe' @('PCSX2_qt.sln','/m','/v:m','/p:PlatformToolset=v143','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true')
+          Run-Native 'msbuild.exe' @('PCSX2_qt.sln','/m','/v:m',"/p:PlatformToolset=$toolset","/p:Configuration=$configuration",'/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true')
           # Generate a new local signing certificate; never use the upstream developer's key.
-          $subject = 'CN=CrowPS2-V62-LocalTest'
+          $subject = 'CN=CrowPS2-V64-LocalTest'
           $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } | Sort-Object NotAfter -Descending | Select-Object -First 1
           if (-not $cert) {
               $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
           }
           $out = Join-Path $env:GITHUB_WORKSPACE 'SSE4-AppPackages'
           New-Item -ItemType Directory -Force $out | Out-Null
-          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V62-LocalTest.cer') | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V64-LocalTest.cer') | Out-Null
           $pw = [Guid]::NewGuid().ToString('N')
           $secure = ConvertTo-SecureString $pw -AsPlainText -Force
           $pfx = Join-Path $env:TEMP ('XBSX2-SSE4-' + [Guid]::NewGuid().ToString('N') + '.pfx')
           try {
               Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $secure | Out-Null
-              $arguments = @('PCSX2_qt.sln','/m','/v:m','/nologo','/p:PlatformToolset=v143','/p:Configuration=Release','/p:Platform=x64','/t:pcsx2-uwp','/p:AppxBundle=Always','/p:AppxBundlePlatforms=x64','/p:AppxPackageSigningEnabled=true',"/p:PackageCertificateKeyFile=$pfx","/p:PackageCertificatePassword=$pw","/p:PackageCertificateThumbprint=$($cert.Thumbprint)","/p:AppxPackageDir=$out\",'/p:AppxSymbolPackageEnabled=false')
+              $arguments = @('PCSX2_qt.sln','/m','/v:m','/nologo',"/p:PlatformToolset=$toolset","/p:Configuration=$configuration",'/p:Platform=x64','/t:pcsx2-uwp','/p:AppxBundle=Always','/p:AppxBundlePlatforms=x64','/p:AppxPackageSigningEnabled=true',"/p:PackageCertificateKeyFile=$pfx","/p:PackageCertificatePassword=$pw","/p:PackageCertificateThumbprint=$($cert.Thumbprint)","/p:AppxPackageDir=$out\",'/p:AppxSymbolPackageEnabled=false')
               Run-Native 'msbuild.exe' $arguments
           } finally {
               Remove-Item $pfx -Force -ErrorAction SilentlyContinue
@@ -2768,7 +2821,7 @@ jobs:
       - name: Upload matching executable and debugging symbols
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.2-debug-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
+          name: CrowPS2-V6.4-debug-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
           path: |
             build/lib-*/pcsx2-uwp*.exe
             build/lib-*/pcsx2-uwp*.pdb
@@ -2776,7 +2829,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.2-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-original-disc-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
+          name: CrowPS2-V6.4-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
