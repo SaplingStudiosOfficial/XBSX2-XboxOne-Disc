@@ -1,4 +1,4 @@
-name: Build CrowPS2 V6.9 EE Logical JIT (Xbox One SSE4)
+name: Build CrowPS2 V6.10 EE Memory (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -64,10 +64,10 @@ on:
         options: [optimized, stock]
         default: optimized
       ee_jit:
-        description: 'compact-logic = new EE masks and shifts; repaired = emitter fixes only; compact-imm = previous immediate arithmetic experiment; stock = unchanged emitter'
+        description: 'memory = repaired emitter + EE address fusion; memory-logic = also V6.9 masks/shifts; compact-logic = V6.9 control; repaired = emitter repair only; compact-imm = previous arithmetic; stock = original'
         type: choice
-        options: [compact-logic, repaired, compact-imm, stock]
-        default: compact-logic
+        options: [memory-logic, memory, compact-logic, repaired, compact-imm, stock]
+        default: memory-logic
 permissions:
   contents: read
 jobs:
@@ -97,7 +97,7 @@ jobs:
               p.write_bytes(d.replace(a,b))
 
           mode=os.environ.get('CROW_EE_JIT','repaired')
-          assert mode in ('stock','repaired','compact-imm','compact-logic')
+          assert mode in ('stock','repaired','compact-imm','compact-logic','memory','memory-logic')
           if mode!='stock':
               f='common/emitter/x86emitter.cpp'
               # A single reduced register is in Index, but REX.B (not REX.X) extends it.
@@ -150,7 +150,7 @@ jobs:
           		recMoveStoT64(info);
           		xADD(xRegister64(EEREC_T), _Imm_);
           	}''')
-          if mode=='compact-logic':
+          if mode in ('compact-logic','memory-logic'):
               # No LEA changes, allocator changes, guest timing changes or BMI/AVX.
               f='pcsx2/x86/ix86-32/iR5900AritImm.cpp'
               change(f, '\t\trecMoveStoT64(info);\n\t\txOP(xRegister64(EEREC_T), _ImmU_);', '''		if (op == LogicalOp::AND)
@@ -179,6 +179,76 @@ jobs:
                       new+='\n\t// Nonzero logical right shift clears bit 31; the 32-bit write already zero extends.'
                   change(f,old,new)
           print('CrowPS2 V6.9 emitter mode:',mode)
+          PYTHON
+          git diff --check
+      - name: Apply V6.10 EE memory address fusion
+        shell: bash
+        env:
+          CROW_EE_JIT: ${{ inputs.ee_jit }}
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          import os
+          mode=os.environ['CROW_EE_JIT']
+          assert mode in ('memory','memory-logic','compact-logic','repaired','compact-imm','stock')
+          if mode not in ('memory','memory-logic'):
+              print('V6.10: original address calculation retained')
+              raise SystemExit(0)
+          p=Path('pcsx2/x86/ix86-32/iR5900LoadStore.cpp')
+          d=p.read_bytes(); nl=b'\r\n' if b'\r\n' in d else b'\n'
+          def change(old,new,count=1):
+              global d
+              a=old.encode().replace(b'\n',nl); b=new.encode().replace(b'\n',nl)
+              assert d.count(a)==count,(old,d.count(a))
+              d=d.replace(a,b)
+          # Shared with the executable regression test; no allocator or VTLB dependencies here.
+          h=Path('pcsx2/x86/ix86-32/CrowEEAddress.h')
+          assert not h.exists()
+          h.write_text('''// CrowPS2: 32-bit wrapped guest address, independent of host pointer width.
+          #pragma once
+          #include "common/emitter/x86emitter.h"
+          inline void CrowEmitEEAddress(const x86Emitter::xRegister32& dst, int src, int offset)
+          {
+              using namespace x86Emitter;
+              xLEA(dst, ptr[xAddressReg(src) + static_cast<sptr>(offset)], true);
+          }
+          ''')
+          change('#include "x86/iR5900LoadStore.h"', '#include "x86/iR5900LoadStore.h"\n#include "CrowEEAddress.h"')
+          change('using namespace Interpreter::OpcodeImpl;\n', '''using namespace Interpreter::OpcodeImpl;
+
+          // Fuse only when the base is already cached in a host GPR. Preserve existing
+          // preload, XMM, constant, and memory paths. The destination remains the original
+          // scratch address register; VTLB/backpatch register metadata is unchanged.
+          static void CrowLoadStoreAddress(bool quad_read = false)
+          {
+              if (_Rs_ != 0 && _Imm_ != 0 && !GPR_IS_CONST1(_Rs_))
+              {
+                  const int base = _checkX86reg(X86TYPE_GPR, _Rs_, MODE_READ);
+                  if (base >= 0)
+                  {
+                      // Preserve the original move helper's XMM-cache bookkeeping, too.
+                      (void)_checkXMMreg(XMMTYPE_GPRREG, _Rs_, MODE_READ);
+                      CrowEmitEEAddress(arg1regd, base, _Imm_);
+                      return;
+                  }
+              }
+              if (quad_read)
+                  _eeMoveGPRtoR(arg1reg, _Rs_);
+              else
+                  _eeMoveGPRtoR(arg1regd, _Rs_);
+              if (_Imm_ != 0)
+                  xADD(arg1regd, _Imm_);
+          }
+          ''')
+          # Only normal aligned instruction paths. Leave unaligned merges, hardware checks,
+          # alignment masks, zero-base/constant cases and actual VTLB accesses unchanged.
+          old='\t\t_eeMoveGPRtoR(arg1regd, _Rs_);\n\t\tif (_Imm_ != 0)\n\t\t\txADD(arg1regd, _Imm_);'
+          for start,end in [('static void recLoad(u32','static void recStore(u32'),('void recLWC1()','void recSWC1()'),('void recSWC1()','} // namespace R5900::Dynarec::OpcodeImpl')]:
+              a=d.index(start.encode()); b=d.index(end.encode(),a+len(start)); part=d[a:b]; o=old.encode().replace(b'\n',nl); n=b'\t\tCrowLoadStoreAddress();'; assert part.count(o)==1,start; d=d[:a]+part.replace(o,n)+d[b:]
+          change('\t\t_eeMoveGPRtoR(arg1reg, _Rs_);\n\t\tif (_Imm_ != 0)\n\t\t\txADD(arg1regd, _Imm_);\n\n\t\t// force 16 byte alignment', '\t\tCrowLoadStoreAddress(true);\n\n\t\t// force 16 byte alignment')
+          change('\t\t\t// TODO(Stenzek): Preload Rs when it\'s live. Turn into LEA.\n\t\t\t_eeMoveGPRtoR(arg1regd, _Rs_);\n\t\t\tif (_Imm_ != 0)\n\t\t\t\txADD(arg1regd, _Imm_);', '\t\t\tCrowLoadStoreAddress();')
+          p.write_bytes(d)
+          print('V6.10: cached-base address fusion applied to 5 load/store paths')
           PYTHON
           git diff --check
       - name: Execute generated SSE4-baseline x64 machine code
@@ -290,6 +360,91 @@ jobs:
           done
           "$CXX" "${flags[@]}" /tmp/crow-emitter-regression.cpp /tmp/crow-x86emitter.o /tmp/crow-movs.o /tmp/crow-groups.o /tmp/crow-simd.o -Wl,--gc-sections -o /tmp/crow-emitter-regression
           /tmp/crow-emitter-regression
+      - name: Execute V6.10 guest-address and guarded memory tests
+        if: inputs.ee_jit == 'memory' || inputs.ee_jit == 'memory-logic'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/crow-memory-regression.cpp <<'CPP'
+          #include "pcsx2/x86/ix86-32/CrowEEAddress.h"
+          #include <array>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <initializer_list>
+          #include <sys/mman.h>
+          using namespace x86Emitter;
+          void pxOnAssertFail(const char* f,int l,const char* fn,const char* msg) { std::fprintf(stderr,"%s:%d %s: %s\n",f,l,fn,msg); std::abort(); }
+          static void prologue() { for(unsigned char b:{0x53,0x55,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57}) xWrite8(b); }
+          static void epilogue() { for(unsigned char b:{0x41,0x5f,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5d,0x5b,0xc3}) xWrite8(b); }
+          int main() {
+              auto* mem=static_cast<unsigned char*>(mmap(nullptr,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
+              if(mem==MAP_FAILED) return 1;
+              auto writable=[&](){if(mprotect(mem,4096,PROT_READ|PROT_WRITE)) std::abort(); xSetPtr(mem);};
+              auto executable=[&](){if(mprotect(mem,4096,PROT_READ|PROT_EXEC)) std::abort();};
+              const int offsets[]={-32768,-129,-128,-1,1,127,128,256,32767};
+              const uint64_t edges[]={0,1,0x7fffffff,0x80000000,0xffffffff,0x100000000,0x12345678ffffffffULL,0x8000000000000000ULL,~0ULL};
+              uint64_t seed=0x9e3779b97f4a7c15ULL; unsigned addr_cases=0,mem_cases=0;
+              using AddressFn=uint64_t(*)(uint64_t);
+              for(int src=0;src<16;++src) for(int dst=0;dst<16;++dst) {
+                  if(src==4||dst==4) continue;
+                  for(int off:offsets) for(bool align:{false,true}) {
+                      writable(); prologue(); xMOV(xRegister64(src),rdi);
+                      CrowEmitEEAddress(xRegister32(dst),src,off);
+                      if(align) xAND(xRegister32(dst),~0x0f);
+                      xMOV(rax,xRegister64(dst)); epilogue(); executable();
+                      auto fn=reinterpret_cast<AddressFn>(mem);
+                      for(int j=0;j<25;++j) {
+                          seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;
+                          const uint64_t v=j<9?edges[j]:seed;
+                          uint32_t expected=static_cast<uint32_t>(v)+static_cast<uint32_t>(off);
+                          if(align) expected&=~0x0fu;
+                          if(fn(v)!=expected) {std::fprintf(stderr,"address mismatch %d %d %d\n",src,dst,off);return 2;} ++addr_cases;
+                      }
+                  }
+              }
+              // Actual accesses with the reserved RBP fastmem base, and RCX as Win64 address scratch.
+              // Guard pages around a writable 4KiB buffer catch out-of-range accesses.
+              auto* guard=static_cast<uint8_t*>(mmap(nullptr,12288,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
+              if(guard==MAP_FAILED||mprotect(guard+4096,4096,PROT_READ|PROT_WRITE)) return 3;
+              auto* data=guard+4096;
+              using MemoryFn=uint64_t(*)(uint64_t,uint8_t*,uint64_t);
+              for(int src=0;src<16;++src) {
+                  if(src==4||src==5||src==11) continue; // RSP, fastmem base, saved value
+                  for(int off:offsets) for(int width:{1,2,4,8,16}) {
+                      writable(); prologue(); xMOV(rbp,rsi); xMOV(r11,rdx); xMOV(xRegister64(src),rdi);
+                      CrowEmitEEAddress(ecx,src,off);
+                      if(width==16) xAND(ecx,~0x0f);
+                      if(width==1) {xMOV(ptr8[rbp+rcx],r11b); xMOVZX(eax,ptr8[rbp+rcx]);}
+                      if(width==2) {xMOV(ptr16[rbp+rcx],xRegister16(11)); xMOVZX(eax,ptr16[rbp+rcx]);}
+                      if(width==4) {xMOV(ptr32[rbp+rcx],r11d); xMOV(eax,ptr32[rbp+rcx]);}
+                      if(width==8) {xMOV(ptr64[rbp+rcx],r11); xMOV(rax,ptr64[rbp+rcx]);}
+                      if(width==16) {xMOVDZX(xmm0,r11); xMOVAPS(ptr128[rbp+rcx],xmm0); xMOVAPS(xmm1,ptr128[rbp+rcx]); xMOVD(rax,xmm1);}
+                      epilogue(); executable(); auto fn=reinterpret_cast<MemoryFn>(mem);
+                      for(uint32_t target:{0u,1u,15u,16u,127u,2047u,4080u}) {
+                          uint32_t base=target-static_cast<uint32_t>(off);
+                          const uint64_t guest=0x1234567800000000ULL|base;
+                          const uint64_t value=0xfedcba9876543210ULL;
+                          std::memset(data,0xa5,4096);
+                          uint64_t expected=width>=8?value:value&((1ULL<<(width*8))-1);
+                          uint32_t dest=width==16?target&~15u:target;
+                          if(fn(guest,data,value)!=expected) return 4;
+                          for(unsigned i=0;i<4096;++i) {
+                              const uint8_t want=(i<dest||i>=dest+width)?0xa5:(i-dest<8?static_cast<uint8_t>(value>>(8*(i-dest))):0);
+                              if(data[i]!=want) return 5;
+                          }
+                          ++mem_cases;
+                      }
+                  }
+              }
+              munmap(guard,12288); munmap(mem,4096);
+              std::printf("PASS: %u native wrapped address tests and %u guarded-buffer load/store tests\n",addr_cases,mem_cases);
+          }
+          CPP
+          CXX=clang++
+          if ! command -v "$CXX" >/dev/null; then CXX=g++; fi
+          "$CXX" -std=c++20 -O2 -msse4.1 -mno-avx -ffunction-sections -fdata-sections -I. /tmp/crow-memory-regression.cpp /tmp/crow-x86emitter.o /tmp/crow-movs.o /tmp/crow-groups.o /tmp/crow-simd.o -Wl,--gc-sections -o /tmp/crow-memory-regression
+          /tmp/crow-memory-regression
       - name: Stock emitter control notice
         if: inputs.ee_jit == 'stock'
         run: echo 'Stock control selected; known extended-address regression tests intentionally skipped.'
@@ -322,8 +477,8 @@ jobs:
            	<Identity
           -	  Name="GamerDad.XBSX2ForGameVault"
           -	  Publisher="CN=GamerDad"
-          +	  Name="LocalTest.CrowPS2V69"
-          +	  Publisher="CN=CrowPS2-V69-LocalTest"
+          +	  Name="LocalTest.CrowPS2V610"
+          +	  Publisher="CN=CrowPS2-V610-LocalTest"
            	  Version="2.0.9.23" />
            
            	<Properties>
@@ -1745,7 +1900,7 @@ jobs:
               change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
           # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
           change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.9.0"')
+          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.10.0"')
           import base64, io
           from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
           
@@ -3342,7 +3497,7 @@ jobs:
               p.write_bytes(d.replace(a,b))
 
           mode=os.environ.get('CROW_EE_JIT','repaired')
-          assert mode in ('stock','repaired','compact-imm','compact-logic')
+          assert mode in ('stock','repaired','compact-imm','compact-logic','memory','memory-logic')
           if mode!='stock':
               f='common/emitter/x86emitter.cpp'
               # A single reduced register is in Index, but REX.B (not REX.X) extends it.
@@ -3395,7 +3550,7 @@ jobs:
           		recMoveStoT64(info);
           		xADD(xRegister64(EEREC_T), _Imm_);
           	}''')
-          if mode=='compact-logic':
+          if mode in ('compact-logic','memory-logic'):
               # No LEA changes, allocator changes, guest timing changes or BMI/AVX.
               f='pcsx2/x86/ix86-32/iR5900AritImm.cpp'
               change(f, '\t\trecMoveStoT64(info);\n\t\txOP(xRegister64(EEREC_T), _ImmU_);', '''		if (op == LogicalOp::AND)
@@ -3424,6 +3579,76 @@ jobs:
                       new+='\n\t// Nonzero logical right shift clears bit 31; the 32-bit write already zero extends.'
                   change(f,old,new)
           print('CrowPS2 V6.9 emitter mode:',mode)
+          PYTHON
+          git diff --check
+      - name: Apply V6.10 EE memory address fusion
+        shell: bash
+        env:
+          CROW_EE_JIT: ${{ inputs.ee_jit }}
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          import os
+          mode=os.environ['CROW_EE_JIT']
+          assert mode in ('memory','memory-logic','compact-logic','repaired','compact-imm','stock')
+          if mode not in ('memory','memory-logic'):
+              print('V6.10: original address calculation retained')
+              raise SystemExit(0)
+          p=Path('pcsx2/x86/ix86-32/iR5900LoadStore.cpp')
+          d=p.read_bytes(); nl=b'\r\n' if b'\r\n' in d else b'\n'
+          def change(old,new,count=1):
+              global d
+              a=old.encode().replace(b'\n',nl); b=new.encode().replace(b'\n',nl)
+              assert d.count(a)==count,(old,d.count(a))
+              d=d.replace(a,b)
+          # Shared with the executable regression test; no allocator or VTLB dependencies here.
+          h=Path('pcsx2/x86/ix86-32/CrowEEAddress.h')
+          assert not h.exists()
+          h.write_text('''// CrowPS2: 32-bit wrapped guest address, independent of host pointer width.
+          #pragma once
+          #include "common/emitter/x86emitter.h"
+          inline void CrowEmitEEAddress(const x86Emitter::xRegister32& dst, int src, int offset)
+          {
+              using namespace x86Emitter;
+              xLEA(dst, ptr[xAddressReg(src) + static_cast<sptr>(offset)], true);
+          }
+          ''')
+          change('#include "x86/iR5900LoadStore.h"', '#include "x86/iR5900LoadStore.h"\n#include "CrowEEAddress.h"')
+          change('using namespace Interpreter::OpcodeImpl;\n', '''using namespace Interpreter::OpcodeImpl;
+
+          // Fuse only when the base is already cached in a host GPR. Preserve existing
+          // preload, XMM, constant, and memory paths. The destination remains the original
+          // scratch address register; VTLB/backpatch register metadata is unchanged.
+          static void CrowLoadStoreAddress(bool quad_read = false)
+          {
+              if (_Rs_ != 0 && _Imm_ != 0 && !GPR_IS_CONST1(_Rs_))
+              {
+                  const int base = _checkX86reg(X86TYPE_GPR, _Rs_, MODE_READ);
+                  if (base >= 0)
+                  {
+                      // Preserve the original move helper's XMM-cache bookkeeping, too.
+                      (void)_checkXMMreg(XMMTYPE_GPRREG, _Rs_, MODE_READ);
+                      CrowEmitEEAddress(arg1regd, base, _Imm_);
+                      return;
+                  }
+              }
+              if (quad_read)
+                  _eeMoveGPRtoR(arg1reg, _Rs_);
+              else
+                  _eeMoveGPRtoR(arg1regd, _Rs_);
+              if (_Imm_ != 0)
+                  xADD(arg1regd, _Imm_);
+          }
+          ''')
+          # Only normal aligned instruction paths. Leave unaligned merges, hardware checks,
+          # alignment masks, zero-base/constant cases and actual VTLB accesses unchanged.
+          old='\t\t_eeMoveGPRtoR(arg1regd, _Rs_);\n\t\tif (_Imm_ != 0)\n\t\t\txADD(arg1regd, _Imm_);'
+          for start,end in [('static void recLoad(u32','static void recStore(u32'),('void recLWC1()','void recSWC1()'),('void recSWC1()','} // namespace R5900::Dynarec::OpcodeImpl')]:
+              a=d.index(start.encode()); b=d.index(end.encode(),a+len(start)); part=d[a:b]; o=old.encode().replace(b'\n',nl); n=b'\t\tCrowLoadStoreAddress();'; assert part.count(o)==1,start; d=d[:a]+part.replace(o,n)+d[b:]
+          change('\t\t_eeMoveGPRtoR(arg1reg, _Rs_);\n\t\tif (_Imm_ != 0)\n\t\t\txADD(arg1regd, _Imm_);\n\n\t\t// force 16 byte alignment', '\t\tCrowLoadStoreAddress(true);\n\n\t\t// force 16 byte alignment')
+          change('\t\t\t// TODO(Stenzek): Preload Rs when it\'s live. Turn into LEA.\n\t\t\t_eeMoveGPRtoR(arg1regd, _Rs_);\n\t\t\tif (_Imm_ != 0)\n\t\t\t\txADD(arg1regd, _Imm_);', '\t\t\tCrowLoadStoreAddress();')
+          p.write_bytes(d)
+          print('V6.10: cached-base address fusion applied to 5 load/store paths')
           PYTHON
           git diff --check
       - name: Configure Jaguar hybrid compiler
@@ -3535,7 +3760,7 @@ jobs:
               if (-not $env:CROW_LLVM_DIR) { throw 'Missing verified LLVM installation path.' }
               $toolArgs = @('/p:DefaultPlatformToolset=v143','/p:WholeProgramOptimization=false',"/p:LLVMInstallDir=$($env:CROW_LLVM_DIR.TrimEnd('\'))/")
           } elseif ($env:CROW_COMPILER -ne 'msvc') { throw 'Unknown compiler mode.' }
-          Write-Host "CrowPS2 V6.9: $env:CROW_COMPILER / Release / x64"
+          Write-Host "CrowPS2 V6.10: $env:CROW_COMPILER / Release / x64"
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' (@('PCSX2_qt.sln','/m','/v:m','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true',"/flp:logfile=$diag\restore-errors.txt;errorsonly") + $toolArgs)
           # Inspect evaluated toolsets before committing to a full compilation.
@@ -3550,14 +3775,14 @@ jobs:
               }
           }
           # Generate a new local signing certificate; never use the upstream developer's key.
-          $subject = 'CN=CrowPS2-V69-LocalTest'
+          $subject = 'CN=CrowPS2-V610-LocalTest'
           $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } | Sort-Object NotAfter -Descending | Select-Object -First 1
           if (-not $cert) {
               $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
           }
           $out = Join-Path $env:GITHUB_WORKSPACE 'SSE4-AppPackages'
           New-Item -ItemType Directory -Force $out | Out-Null
-          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V69-LocalTest.cer') | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V610-LocalTest.cer') | Out-Null
           $pw = [Guid]::NewGuid().ToString('N')
           $secure = ConvertTo-SecureString $pw -AsPlainText -Force
           $pfx = Join-Path $env:TEMP ('XBSX2-SSE4-' + [Guid]::NewGuid().ToString('N') + '.pfx')
@@ -3575,13 +3800,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.9-build-diagnostics-${{ github.run_id }}
+          name: CrowPS2-V6.10-build-diagnostics-${{ github.run_id }}
           path: CrowBuildDiagnostics/
           if-no-files-found: ignore
       - name: Upload matching executable and debugging symbols
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.9-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
+          name: CrowPS2-V6.10-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
           path: |
             build/lib-*/pcsx2-uwp*.exe
             build/lib-*/pcsx2-uwp*.pdb
@@ -3591,7 +3816,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.9-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
+          name: CrowPS2-V6.10-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
