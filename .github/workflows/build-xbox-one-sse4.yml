@@ -1,4 +1,4 @@
-name: Build CrowPS2 V6.22 Consolidated EE Performance (Xbox One SSE4)
+name: Build CrowPS2 Hail Mary (Experimental Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -63,6 +63,11 @@ on:
         type: choice
         options: [bundle, deadline-fast, event-inline, full-fast, dma-fast, slice-fast, event-fast, optimized, stock]
         default: bundle
+      iop_schedule:
+        description: 'Experimental IOP cadence in guest EE cycles. exact uses the normal scheduler.'
+        type: choice
+        options: [exact, '256', '512', '1024', '1536']
+        default: '512'
       ee_jit:
         description: 'ee-fast adds jump writeback elision and compact SLTI/SLTIU to V6.13; delay-link = V6.13 control'
         type: choice
@@ -1115,14 +1120,14 @@ jobs:
          	<Identity
         -	  Name="GamerDad.XBSX2ForGameVault"
         -	  Publisher="CN=GamerDad"
-        +	  Name="LocalTest.CrowPS2V610"
+        +	  Name="LocalTest.CrowPS2HailMary"
         +	  Publisher="CN=CrowPS2-V610-LocalTest"
          	  Version="2.0.9.23" />
          
          	<Properties>
         -		<DisplayName>Game Vault · PS2 (XBSX2)</DisplayName>
         -		<PublisherDisplayName>Skitzelles</PublisherDisplayName>
-        +		<DisplayName>CrowPS2</DisplayName>
+        +		<DisplayName>CrowPS2 Hail Mary</DisplayName>
         +		<PublisherDisplayName>Local Test Build</PublisherDisplayName>
          		<Logo>Assets\StoreLogo.png</Logo>
          	</Properties>
@@ -1132,7 +1137,7 @@ jobs:
          
          			<uap:VisualElements
         -			  DisplayName="Game Vault · PS2 (XBSX2)"
-        +			  DisplayName="CrowPS2"
+        +			  DisplayName="CrowPS2 Hail Mary"
          			  Description="XBSX2 (PlayStation 2 emulator by SternXD, based on PCSX2) built for Game Vault: plays from any USB drive and from the console's disc drive"
          			  Square150x150Logo="Assets\Square150x150Logo.png"
          			  Square44x44Logo="Assets\Square44x44Logo.png"
@@ -1141,7 +1146,7 @@ jobs:
          				<uap:Extension Category="windows.protocol">
          					<!-- its own link name, so it never competes with the original XBSX2 for "xbsx2:" -->
         -					<uap:Protocol Name="gamevault-xbsx2" />
-        +					<uap:Protocol Name="crowps2-v642" />
+        +					<uap:Protocol Name="crowps2-hail-mary" />
          				</uap:Extension>
          			</Extensions>
          
@@ -2538,7 +2543,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.22.0"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.0.0"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -4562,6 +4567,87 @@ jobs:
         p.write_bytes(data)
         PYTHON
         git diff --check
+    - name: Add bounded IOP slice coalescing
+      if: inputs.iop_schedule != 'exact'
+      shell: bash
+      env:
+        CROW_HAIL_BUDGET: ${{ inputs.iop_schedule }}
+        EE_PROFILE: ${{ inputs.ee_profile }}
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+        import os
+
+        budget = int(os.environ['CROW_HAIL_BUDGET'])
+        assert budget in (256, 512, 1024, 1536)
+        ee = 'pcsx2/R5900.cpp'
+
+        def change(file, old, new):
+            p = Path(file)
+            d = p.read_bytes()
+            eol = b'\r\n' if b'\r\n' in d else b'\n'
+            a = old.encode().replace(b'\n', eol)
+            b = new.encode().replace(b'\n', eol)
+            assert d.count(a) == 1, (file, old, d.count(a))
+            p.write_bytes(d.replace(a,b))
+
+        if '#include "IopHw.h"' not in Path(ee).read_text():
+            change(ee, '#include "R3000A.h"', '#include "R3000A.h"\n#include "IopHw.h"')
+        change(ee, '#include "Hardware.h"', '#include "Hardware.h"\n#include "Sif.h"')
+        change(ee, '__fi void _cpuEventTest_Shared()', '''static constexpr s32 CrowIopSliceLimit = @BUDGET@;
+
+        static __fi bool CrowDeferIopSlice(s32 debt)
+        {
+        \tif (debt >= CrowIopSliceLimit || psxRegs.interrupt || iopEventTestIsActive)
+        \t\treturn false;
+        \tif (PSXCLK != 36864000u || !VMManager::Internal::HasBootedELF())
+        \t\treturn false;
+        \tif (cpuTestCycle(nextStartCounter, nextDeltaCounter))
+        \t\treturn false;
+        \tif (psxHu32(HW_ICTRL) && (psxHu32(HW_ISTAT) & psxHu32(HW_IMASK)))
+        \t\treturn false;
+
+        \t// Preserve forced work, pending SIF transfers, and announced IOP deadlines.
+        \tconstexpr u32 sifEvents = (1u << DMAC_SIF0) | (1u << DMAC_SIF1) | (1u << DMAC_SIF2);
+        \tif (cpuRegs.interrupt & sifEvents)
+        \t\treturn false;
+        \tconst auto sifBusy = [](const _sif& sif) {
+        \t\treturn sif.ee.busy || sif.iop.busy || sif.fifo.size != 0;
+        \t};
+        \tif (sifBusy(sif0) || sifBusy(sif1) || sifBusy(sif2))
+        \t\treturn false;
+
+        \tconst s32 untilIopEvent = static_cast<s32>(psxRegs.iopNextEventCycle - psxRegs.cycle);
+        \treturn untilIopEvent > (CrowIopSliceLimit + 7) / 8;
+        }
+
+        __fi void _cpuEventTest_Shared()'''.replace('@BUDGET@', str(budget)))
+        change(ee, '\tif (EEsCycle > 0)\n\t\tiopEventAction = true;', '''\tconst bool crowDeferred = EEsCycle > 0 && !iopEventAction && CrowDeferIopSlice(EEsCycle);
+        \tif (EEsCycle > 0 && !crowDeferred)
+        \t\tiopEventAction = true;''')
+        change(ee, '\t// Apply vsync and other counter nextCycles', '''\t// Carry the full debt forward. Only shorten the next check.
+        \tif (crowDeferred)
+        \t\tcpuSetNextEventDelta(iopEventAction ? 0 : CrowIopSliceLimit - EEsCycle);
+
+        \t// Apply vsync and other counter nextCycles''')
+
+        if os.environ['EE_PROFILE'] == 'sample':
+            change('pcsx2/CrowEEProfile.h', 'inline Counter counters[Count];',
+                'inline Counter counters[Count];\ninline std::atomic<std::uint64_t> hailDeferred{};')
+            change(ee, '\tif (EEsCycle > 0 && !crowDeferred)', '''\tif (crowDeferred)
+        \t{
+        \t\tstatic thread_local unsigned sequence = 0;
+        \t\tif ((++sequence & 63u) == 0)
+        \t\t\tCrowEEProfile::hailDeferred.fetch_add(1, std::memory_order_relaxed);
+        \t}
+        \tif (EEsCycle > 0 && !crowDeferred)''')
+            change('pcsx2-uwp/src/UWPHost.cpp', '\tfor (unsigned i=0; i<CrowEEProfile::Count; ++i)', '''\tConsole.WriteLn(fmt::format("Crow Hail Mary: {} deferred IOP entries (estimated), over {:.1f}s",
+        \t\tCrowEEProfile::hailDeferred.exchange(0, std::memory_order_relaxed) * 64, seconds));
+        \tfor (unsigned i=0; i<CrowEEProfile::Count; ++i)''')
+
+        print(f'Hail Mary: experimental IOP scheduling interval {budget} guest EE cycles')
+        PYTHON
+        git diff --check
     - name: Configure Jaguar hybrid compiler
       if: inputs.compiler != 'msvc'
       shell: bash
@@ -4671,7 +4757,7 @@ jobs:
             if (-not $env:CROW_LLVM_DIR) { throw 'Missing verified LLVM installation path.' }
             $toolArgs = @('/p:DefaultPlatformToolset=v143','/p:WholeProgramOptimization=false',"/p:LLVMInstallDir=$($env:CROW_LLVM_DIR.TrimEnd('\'))/")
         } elseif ($env:CROW_COMPILER -ne 'msvc') { throw 'Unknown compiler mode.' }
-        Write-Host "CrowPS2 V6.22: $env:CROW_COMPILER / Release / x64"
+        Write-Host "CrowPS2 Hail Mary: $env:CROW_COMPILER / Release / x64"
         Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
         Run-Native 'msbuild.exe' (@('PCSX2_qt.sln','/m','/v:m','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true',"/flp:logfile=$diag\restore-errors.txt;errorsonly") + $toolArgs)
         # Inspect evaluated toolsets before committing to a full compilation.
@@ -4711,13 +4797,13 @@ jobs:
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-V6.22-build-diagnostics-${{ github.run_id }}
+        name: CrowPS2-Hail-Mary-build-diagnostics-${{ github.run_id }}
         path: CrowBuildDiagnostics/
         if-no-files-found: ignore
     - name: Upload matching executable and debugging symbols
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-V6.22-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
+        name: CrowPS2-Hail-Mary-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
         path: |
           build/lib-*/pcsx2-uwp*.exe
           build/lib-*/pcsx2-uwp*.pdb
@@ -4727,7 +4813,7 @@ jobs:
     - name: Upload installable packages only
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-V6.22-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
+        name: CrowPS2-Hail-Mary-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-iop-${{ inputs.iop_schedule }}-${{ inputs.cpu_pipeline }}
         path: |
           SSE4-AppPackages/**/*.appx
           SSE4-AppPackages/**/*.appxbundle
