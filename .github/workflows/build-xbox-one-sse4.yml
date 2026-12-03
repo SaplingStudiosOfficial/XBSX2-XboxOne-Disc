@@ -1,4 +1,4 @@
-name: Build Xbox One SSE4 V3 startup test
+name: Build Xbox One SSE4 V4 performance test
 on:
   workflow_dispatch:
 permissions:
@@ -32,14 +32,14 @@ jobs:
            	<Identity
           -	  Name="GamerDad.XBSX2ForGameVault"
           -	  Publisher="CN=GamerDad"
-          +	  Name="LocalTest.XBSX2GameVaultSSE4V3"
-          +	  Publisher="CN=XBSX2-SSE4-V3-LocalTest"
+          +	  Name="LocalTest.XBSX2GameVaultSSE4V4"
+          +	  Publisher="CN=XBSX2-SSE4-V4-LocalTest"
            	  Version="2.0.9.23" />
            
            	<Properties>
           -		<DisplayName>Game Vault · PS2 (XBSX2)</DisplayName>
           -		<PublisherDisplayName>Skitzelles</PublisherDisplayName>
-          +		<DisplayName>XBSX2 Game Vault SSE4 V3</DisplayName>
+          +		<DisplayName>XBSX2 Game Vault SSE4 V4</DisplayName>
           +		<PublisherDisplayName>Local Test Build</PublisherDisplayName>
            		<Logo>Assets\StoreLogo.png</Logo>
            	</Properties>
@@ -49,7 +49,7 @@ jobs:
            
            			<uap:VisualElements
           -			  DisplayName="Game Vault · PS2 (XBSX2)"
-          +			  DisplayName="XBSX2 Game Vault SSE4 V3"
+          +			  DisplayName="XBSX2 Game Vault SSE4 V4"
            			  Description="XBSX2 (PlayStation 2 emulator by SternXD, based on PCSX2) built for Game Vault: plays from any USB drive and from the console's disc drive"
            			  Square150x150Logo="Assets\Square150x150Logo.png"
            			  Square44x44Logo="Assets\Square44x44Logo.png"
@@ -58,7 +58,7 @@ jobs:
            				<uap:Extension Category="windows.protocol">
            					<!-- its own link name, so it never competes with the original XBSX2 for "xbsx2:" -->
           -					<uap:Protocol Name="gamevault-xbsx2" />
-          +					<uap:Protocol Name="gamevault-xbsx2-sse4v3" />
+          +					<uap:Protocol Name="gamevault-xbsx2-sse4v4" />
            				</uap:Extension>
            			</Extensions>
            
@@ -95,6 +95,227 @@ jobs:
           PYTHON
           git diff --check
           git diff -- pcsx2-uwp/src/main.cpp
+      - name: Apply V4 physical-disc performance patch
+        shell: bash
+        run: |
+          cat > v4-opt.patch <<'PATCH'
+          --- a/pcsx2/CDVD/CDVDdiscThread.cpp
+          +++ b/pcsx2/CDVD/CDVDdiscThread.cpp
+          @@ -4,7 +4,9 @@
+           #include "CDVDdiscReader.h"
+           #include "CDVD/CDVD.h"
+           
+          +#include <algorithm>
+           #include <atomic>
+          +#include <chrono>
+           #include <condition_variable>
+           #include <cstring>
+           #include <limits>
+          @@ -23,11 +25,10 @@
+           	u8 data[2352 * sectors_per_read];
+           };
+           
+          -u32 g_last_sector_block_lsn;
+          +std::atomic<u32> g_last_sector_block_lsn{0};
+           
+           static std::thread s_thread;
+           
+          -static std::mutex s_notify_lock;
+           static std::condition_variable s_notify_cv;
+           static std::mutex s_request_lock;
+           static std::queue<u32> s_request_queue;
+          @@ -75,14 +76,15 @@
+           	return Cache[entry].lsn == lsn;
+           }
+           
+          -static bool cdvdCacheFetch(u32 lsn, u8* data)
+          +// Copy just the sector-sized slice consumed by the caller, not the entire block.
+          +static bool cdvdCacheFetch(u32 lsn, u8* data, u32 offset)
+           {
+           	std::lock_guard<std::mutex> guard(s_cache_lock);
+           	u32 entry = cdvdSectorHash(lsn);
+           
+           	if (Cache[entry].lsn == lsn)
+           	{
+          -		memcpy(data, Cache[entry].data, 2352 * sectors_per_read);
+          +		memcpy(data + offset, Cache[entry].data + offset, 2352);
+           		return true;
+           	}
+           	//printf("NOT IN CACHE\n");
+          @@ -100,7 +102,10 @@
+           
+           static bool cdvdReadBlockOfSectors(u32 sector, u8* data)
+           {
+          -	u32 count = std::min(sectors_per_read, src->GetSectorCount() - sector);
+          +	const u32 total = src->GetSectorCount();
+          +	if (sector >= total)
+          +		return false;
+          +	u32 count = std::min(sectors_per_read, total - sector);
+           	const s32 media = src->GetMediaType();
+           
+           	// TODO: Is it really necessary to retry if it fails? I'm not sure the
+          @@ -139,6 +144,7 @@
+           			disc_has_changed = true;
+           			curDiskType = CDVD_TYPE_NODISC;
+           			curTrayStatus = CDVD_TRAY_OPEN;
+          +			cdvdCacheReset();
+           			cdvdCallNewDiscCB();
+           		}
+           	}
+          @@ -169,20 +175,36 @@
+           	u32 prefetches_left = 0;
+           
+           	printf(" * CDVD: IO thread started...\n");
+          -	std::unique_lock<std::mutex> guard(s_notify_lock);
+          +	// The Xbox status check is a synchronous drive command. Poll at a bounded
+          +	// interval rather than before every 32 KB block; a failed read forces a poll.
+          +	using Clock = std::chrono::steady_clock;
+          +	auto next_poll = Clock::time_point::min();
+          +	bool not_ready = false;
+           
+           	while (cdvd_is_open)
+           	{
+          -		if (cdvdUpdateDiscStatus())
+          -		{
+          -			// Need to sleep some to avoid an aggressive spin that sucks the cpu dry.
+          -			s_notify_cv.wait_for(guard, std::chrono::milliseconds(10));
+          +		if (Clock::now() >= next_poll)
+          +		{
+          +			not_ready = cdvdUpdateDiscStatus();
+          +			next_poll = Clock::now() + std::chrono::milliseconds(250);
+          +		}
+          +		if (not_ready)
+          +		{
+           			prefetches_left = 0;
+          +			std::unique_lock<std::mutex> lock(s_request_lock);
+          +			s_notify_cv.wait_until(lock, next_poll, [] { return !cdvd_is_open.load(); });
+           			continue;
+           		}
+           
+           		if (prefetches_left == 0)
+          -			s_notify_cv.wait_for(guard, std::chrono::milliseconds(250));
+          +		{
+          +			// Use the same mutex as the producer, so a queued request cannot
+          +			// lose its notification and wait for the 250 ms idle timeout.
+          +			std::unique_lock<std::mutex> lock(s_request_lock);
+          +			s_notify_cv.wait_until(lock, next_poll, [] {
+          +				return !cdvd_is_open.load() || !s_request_queue.empty();
+          +			});
+          +		}
+           
+           		// check again to make sure we're not done here...
+           		if (!cdvd_is_open)
+          @@ -209,7 +231,7 @@
+           
+           			--prefetches_left;
+           
+          -			u32 next_prefetch_lsn = g_last_sector_block_lsn + sectors_per_read;
+          +			u32 next_prefetch_lsn = g_last_sector_block_lsn.load(std::memory_order_relaxed) + sectors_per_read;
+           			request_lsn = next_prefetch_lsn;
+           		}
+           
+          @@ -224,6 +246,7 @@
+           			{
+           				// If the read fails, further reads are likely to fail too.
+           				prefetches_left = 0;
+          +				next_poll = Clock::time_point::min();
+           				continue;
+           			}
+           		}
+          @@ -234,7 +257,7 @@
+           			continue;
+           
+           		// Prefetch
+          -		u32 next_prefetch_lsn = g_last_sector_block_lsn + sectors_per_read;
+          +		u32 next_prefetch_lsn = g_last_sector_block_lsn.load(std::memory_order_relaxed) + sectors_per_read;
+           		if (next_prefetch_lsn >= src->GetSectorCount())
+           		{
+           			prefetches_left = 0;
+          @@ -253,16 +276,23 @@
+           {
+           	if (cdvd_is_open == false)
+           	{
+          -		cdvd_is_open = true;
+          +		cdvdCacheReset();
+          +		{
+          +			std::lock_guard<std::mutex> lock(s_request_lock);
+          +			s_request_queue = decltype(s_request_queue)();
+          +			cdvd_is_open = true;
+          +		}
+          +		g_last_sector_block_lsn = 0;
+           		s_thread = std::thread(cdvdThread);
+           	}
+          -
+          -	cdvdCacheReset();
+           }
+           
+           void cdvdStopThread()
+           {
+          -	cdvd_is_open = false;
+          +	{
+          +		std::lock_guard<std::mutex> lock(s_request_lock);
+          +		cdvd_is_open = false;
+          +	}
+           	s_notify_cv.notify_one();
+           	if (s_thread.joinable())
+           		s_thread.join();
+          @@ -294,7 +324,8 @@
+           	// Align to cache block
+           	u32 sector_block = sector & ~(sectors_per_read - 1);
+           
+          -	if (!cdvdCacheFetch(sector_block, buffer))
+          +	const u32 cache_offset = (src->GetMediaType() >= 0 ? 2048 : 2352) * (sector - sector_block);
+          +	if (!cdvdCacheFetch(sector_block, buffer, cache_offset))
+           		if (cdvdReadBlockOfSectors(sector_block, buffer))
+           			cdvdCacheUpdate(sector_block, buffer);
+           
+          @@ -333,7 +364,8 @@
+           	// Align to cache block
+           	u32 sector_block = sector & ~(sectors_per_read - 1);
+           
+          -	if (!cdvdCacheFetch(sector_block, data))
+          +	const u32 cache_offset = (src->GetMediaType() >= 0 ? 2048 : 2352) * (sector - sector_block);
+          +	if (!cdvdCacheFetch(sector_block, data, cache_offset))
+           	{
+           		if (cdvdReadBlockOfSectors(sector_block, data))
+           			cdvdCacheUpdate(sector_block, data);
+          --- a/pcsx2/CDVD/CDVDdiscReader.cpp
+          +++ b/pcsx2/CDVD/CDVDdiscReader.cpp
+          @@ -10,6 +10,7 @@
+           
+           #include "fmt/format.h"
+           
+          +#include <atomic>
+           #include <condition_variable>
+           #include <mutex>
+           #include <thread>
+          @@ -120,7 +121,7 @@
+           
+           std::unique_ptr<IOCtlSrc> src;
+           
+          -extern u32 g_last_sector_block_lsn;
+          +extern std::atomic<u32> g_last_sector_block_lsn;
+           
+           ///////////////////////////////////////////////////////////////////////////////
+           // keepAliveThread throws a read event regularly to prevent drive spin down  //
+          @@ -138,9 +139,9 @@
+           
+           		//printf(" * keepAliveThread: polling drive.\n");
+           		if (src->GetMediaType() >= 0)
+          -			src->ReadSectors2048(g_last_sector_block_lsn, 1, throwaway);
+          +			src->ReadSectors2048(g_last_sector_block_lsn.load(std::memory_order_relaxed), 1, throwaway);
+           		else
+          -			src->ReadSectors2352(g_last_sector_block_lsn, 1, throwaway);
+          +			src->ReadSectors2352(g_last_sector_block_lsn.load(std::memory_order_relaxed), 1, throwaway);
+           	}
+           
+           	printf(" * CDVD: KeepAlive thread finished.\n");
+          PATCH
+          git apply --check v4-opt.patch
+          git apply v4-opt.patch
+          git diff --check
+          git diff --stat
+          git diff -- pcsx2/CDVD/CDVDdiscThread.cpp pcsx2/CDVD/CDVDdiscReader.cpp
       - name: Cache UWP dependencies
         uses: actions/cache@v4
         with:
@@ -121,14 +342,14 @@ jobs:
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' @('PCSX2_qt.sln','/m','/v:m','/p:PlatformToolset=v143','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true')
           # Generate a new local signing certificate; never use the upstream developer's key.
-          $subject = 'CN=XBSX2-SSE4-V3-LocalTest'
+          $subject = 'CN=XBSX2-SSE4-V4-LocalTest'
           $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } | Sort-Object NotAfter -Descending | Select-Object -First 1
           if (-not $cert) {
               $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
           }
           $out = Join-Path $env:GITHUB_WORKSPACE 'SSE4-AppPackages'
           New-Item -ItemType Directory -Force $out | Out-Null
-          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'XBSX2-SSE4-V3-LocalTest.cer') | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'XBSX2-SSE4-V4-LocalTest.cer') | Out-Null
           $pw = [Guid]::NewGuid().ToString('N')
           $secure = ConvertTo-SecureString $pw -AsPlainText -Force
           $pfx = Join-Path $env:TEMP ('XBSX2-SSE4-' + [Guid]::NewGuid().ToString('N') + '.pfx')
@@ -144,7 +365,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: XBSX2-GameVault-SSE4-V3
+          name: XBSX2-GameVault-SSE4-V4
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
