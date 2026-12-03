@@ -4895,6 +4895,372 @@ jobs:
 
         ee.write_text(ee_text)
         PYTHON
+    - name: Restore manual EE timing in Xbox Options
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+
+        path = Path("pcsx2/ImGui/FullscreenUI_Settings.cpp")
+        source = path.read_bytes()
+        eol = b"\r\n" if b"\r\n" in source else b"\n"
+        source = source.decode().replace("\r\n", "\n")
+        start = source.index("\tstatic constexpr const char* ee_cycle_rate_settings[]")
+        end = source.index("\n\t};", source.index("ee_cycle_skip_settings[]", start)) + len("\n\t};")
+        choices = source[start:end]
+        start = source.index('\tDrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_GAUGE_HIGH, "EE Cycle Rate")')
+        end = source.index("\n\tDrawToggleSetting", start)
+        controls = source[start:end]
+        anchor = '\tMenuHeading("Performance Testing (optional)");\n'
+        assert source.count(anchor) == 1
+        source = source.replace(anchor, '\tMenuHeading("EE Timing");\n' + choices + "\n" + controls + "\n" + anchor)
+        path.write_bytes(source.replace("\n", eol.decode()).encode())
+        PYTHON
+    - name: Expose hardware rendering resolution in Xbox Options
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+
+        path = Path("pcsx2/ImGui/FullscreenUI_Settings.cpp")
+        raw = path.read_bytes()
+        eol = b"\r\n" if b"\r\n" in raw else b"\n"
+        source = raw.decode().replace("\r\n", "\n")
+        profile = '\tbsi->SetFloatValue("Framerate", "NominalScalar", 1.0f);\n'
+        reset = '\tbsi->SetFloatValue(gs, "upscale_multiplier", 1.0f);\n'
+        profile_start = source.index("static void CrowApplyPreset(")
+        reset_at = source.index(profile + reset, profile_start)
+        assert reset_at < source.index("void FullscreenUI::DrawCrowProfileAndMetrics", profile_start)
+        source = source[:reset_at] + source[reset_at:].replace(profile + reset, profile, 1)
+        anchor = '\tMenuHeading("Display and Sound");\n'
+        control = """\tstatic constexpr const char* render_modes[] = {"1x Native", "2x Native (~720p)", "3x Native (~1080p)"};
+        \tstatic constexpr float render_scales[] = {1.0f, 2.0f, 3.0f};
+        \tDrawFloatListSetting(bsi, "Graphics Resolution", "Sets the internal resolution for hardware rendering. Higher resolutions can reduce emulation speed.",
+        \t\t"EmuCore/GS", "upscale_multiplier", 1.0f, render_modes, render_scales, std::size(render_modes), false);
+        """
+        assert source.count(anchor) == 1
+        source = source.replace(anchor, anchor + control)
+        path.write_bytes(source.encode().replace(b"\n", eol))
+        PYTHON
+    - name: Warm previously seen D3D11 game shaders at boot
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+
+        def add(file, old, new):
+            p=Path(file)
+            data=p.read_bytes()
+            eol=b'\r\n' if b'\r\n' in data else b'\n'
+            a=old.encode().replace(b'\n',eol)
+            b=new.encode().replace(b'\n',eol)
+            assert data.count(a)==1,(file,old,data.count(a))
+            p.write_bytes(data.replace(a,b))
+
+        device='pcsx2/GS/Renderers/DX11/GSDevice11'
+        gs='pcsx2/GS/GS.cpp'
+        vm='pcsx2/VMManager.cpp'
+        add(device+'.h','void SetupPS(const PSSelector& sel, const GSHWDrawConfig::PSConstantBuffer* cb, PSSamplerSelector ssel);',
+        '''void SetupPS(const PSSelector& sel, const GSHWDrawConfig::PSConstantBuffer* cb, PSSamplerSelector ssel
+        #ifdef WINRT_XBOX
+        		, bool warmup = false
+        #endif
+        	);
+        #ifdef WINRT_XBOX
+        	std::unordered_set<PSSelector, GSHWDrawConfig::PSSelectorHash> m_game_shaders;
+        	std::string m_game_shader_path;
+        	bool m_game_shaders_dirty = false;
+        #endif''')
+        add(device+'.h','#pragma once','#pragma once\n\n#ifdef WINRT_XBOX\n#include <unordered_set>\n#endif')
+        add(device+'.h','\n\tRenderAPI GetRenderAPI() const override;',
+        '''\n#ifdef WINRT_XBOX
+        	bool BeginGameShaderWarmup(u32 crc);
+        	void WarmGameShaders();
+        	void SaveGameShaderHistory();
+        #endif
+        	RenderAPI GetRenderAPI() const override;''')
+        add(device+'.cpp','#include "common/Error.h"','#include "common/Error.h"\n#include "common/FileSystem.h"')
+        add(device+'.cpp','void GSDevice11::Destroy()\n{','''void GSDevice11::Destroy()
+        {
+        #ifdef WINRT_XBOX
+        	SaveGameShaderHistory();
+        #endif''')
+        add(device+'.cpp','void GSDevice11::SetupPS(const PSSelector& sel, const GSHWDrawConfig::PSConstantBuffer* cb, PSSamplerSelector ssel)\n{',
+        '''#ifdef WINRT_XBOX
+        static constexpr size_t MAX_GAME_SHADER_KEYS = 256;
+
+        bool GSDevice11::BeginGameShaderWarmup(u32 crc)
+        {
+        	SaveGameShaderHistory();
+        	m_game_shaders.clear();
+        	m_game_shader_path.clear();
+        	m_game_shaders_dirty = false;
+        	if (!crc || GSConfig.DisableShaderCache)
+        		return false;
+
+        	m_game_shader_path = Path::Combine(EmuFolders::Cache, fmt::format("crow-dx11-ps-v1-{:08X}.bin", crc));
+        	const s64 size = FileSystem::GetPathFileSize(m_game_shader_path.c_str());
+        	if (size <= 0 || size > static_cast<s64>(MAX_GAME_SHADER_KEYS * sizeof(PSSelector)) ||
+        		size % sizeof(PSSelector) != 0)
+        		return false;
+
+        	const auto data = FileSystem::ReadBinaryFile(m_game_shader_path.c_str());
+        	if (!data || data->size() != static_cast<size_t>(size))
+        		return false;
+
+        	for (size_t offset = 0; offset < data->size(); offset += sizeof(PSSelector))
+        	{
+        		PSSelector selector;
+        		std::memcpy(&selector, data->data() + offset, sizeof(selector));
+        		m_game_shaders.insert(selector);
+        	}
+        	return std::any_of(m_game_shaders.begin(), m_game_shaders.end(),
+        		[this](const PSSelector& selector) { return !m_ps.contains(selector); });
+        }
+
+        void GSDevice11::WarmGameShaders()
+        {
+        	for (const PSSelector& selector : m_game_shaders)
+        		SetupPS(selector, nullptr, {}, true);
+        }
+
+        void GSDevice11::SaveGameShaderHistory()
+        {
+        	if (!m_game_shaders_dirty || m_game_shader_path.empty())
+        		return;
+
+        	const std::vector<PSSelector> selectors(m_game_shaders.begin(), m_game_shaders.end());
+        	const std::string temporary = m_game_shader_path + ".tmp";
+        	if (FileSystem::WriteBinaryFile(temporary.c_str(), selectors.data(), selectors.size() * sizeof(PSSelector)) &&
+        		FileSystem::RenamePath(temporary.c_str(), m_game_shader_path.c_str()))
+        		m_game_shaders_dirty = false;
+        }
+        #endif
+
+        void GSDevice11::SetupPS(const PSSelector& sel, const GSHWDrawConfig::PSConstantBuffer* cb, PSSamplerSelector ssel
+        #ifdef WINRT_XBOX
+        	, bool warmup
+        #endif
+        )
+        {''')
+        add(device+'.cpp','\t\ti = m_ps.try_emplace(sel, std::move(ps)).first;\n\t}\n\n\tif (cb',
+        '''		i = m_ps.try_emplace(sel, std::move(ps)).first;
+        	}
+
+        #ifdef WINRT_XBOX
+        	if (warmup)
+        	{
+        		// Leave a failed warmup eligible for the normal draw-time path.
+        		if (!i->second)
+        			m_ps.erase(i);
+        		return;
+        	}
+        	if (i->second && !m_game_shader_path.empty() && m_game_shaders.size() < MAX_GAME_SHADER_KEYS)
+        		m_game_shaders_dirty |= m_game_shaders.insert(sel).second;
+        #endif
+
+        	if (cb''')
+        add(gs,'#include "ImGui/ImGuiManager.h"','#include "ImGui/ImGuiManager.h"\n#if defined(WINRT_XBOX)\n#include "ImGui/ImGuiFullscreen.h"\n#endif')
+        add(gs,'void GSGameChanged()','''#if defined(WINRT_XBOX)
+        void GSWarmGameShaders(u32 crc, const std::string& title)
+        {
+        	if (!g_gs_device || g_gs_device->GetRenderAPI() != RenderAPI::D3D11 ||
+        		!static_cast<GSDevice11*>(g_gs_device.get())->BeginGameShaderWarmup(crc))
+        		return;
+
+        	constexpr const char* dialog = "crow_shader_warmup";
+        	ImGuiFullscreen::OpenProgressDialog(dialog, fmt::format("Precompiling shaders for {}", title), 0, 0, 0);
+        	GSPresentCurrentFrame();
+        	if (g_gs_device && g_gs_device->GetRenderAPI() == RenderAPI::D3D11)
+        		static_cast<GSDevice11*>(g_gs_device.get())->WarmGameShaders();
+        	ImGuiFullscreen::CloseProgressDialog(dialog);
+        }
+
+        void GSSaveGameShaderHistory()
+        {
+        	if (g_gs_device && g_gs_device->GetRenderAPI() == RenderAPI::D3D11)
+        		static_cast<GSDevice11*>(g_gs_device.get())->SaveGameShaderHistory();
+        }
+        #endif
+
+        void GSGameChanged()''')
+        add('pcsx2/GS/GS.h','void GSPresentCurrentFrame();','''void GSPresentCurrentFrame();
+        #if defined(WINRT_XBOX)
+        void GSWarmGameShaders(u32 crc, const std::string& title);
+        void GSSaveGameShaderHistory();
+        #endif''')
+        add(vm,'#include "GS.h"','#include "GS.h"\n#if defined(WINRT_XBOX)\n#include "GS/GS.h"\n#endif')
+        add(vm,'\tConsole.WriteLn("Opening SPU2...");','''#if defined(WINRT_XBOX)
+        	MTGS::RunOnGSThread([crc = GetDiscCRC(), title = GetTitle(false)]() {
+        		GSWarmGameShaders(crc, title);
+        	});
+        	MTGS::WaitGS(false, false, false);
+        #endif
+
+        	Console.WriteLn("Opening SPU2...");''')
+        add(vm,'\t// If the fullscreen UI is running, do a hardware reset on the GS','''#if defined(WINRT_XBOX)
+        	MTGS::RunOnGSThread(GSSaveGameShaderHistory);
+        	MTGS::WaitGS(false, false, false);
+        #endif
+
+        	// If the fullscreen UI is running, do a hardware reset on the GS''')
+        PYTHON
+    - name: Animate PS2 disc insertion and exit on physical ejection
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+
+        def change(file, old, new):
+            path = Path(file)
+            raw = path.read_bytes()
+            eol = b'\r\n' if b'\r\n' in raw else b'\n'
+            before = old.encode().replace(b'\n', eol)
+            assert raw.count(before) == 1, (file, old)
+            path.write_bytes(raw.replace(before, new.encode().replace(b'\n', eol)))
+
+        host = 'pcsx2-uwp/src/UWPHost.cpp'
+        ui = 'pcsx2/ImGui/FullscreenUI.cpp'
+        header = 'pcsx2/ImGui/FullscreenUI.h'
+        drive = 'pcsx2/CDVD/Windows/IOCtlSrcXbox.inl'
+        reader = 'pcsx2/CDVD/CDVDdiscReader.h'
+
+        change(reader, 'XboxDiscProbeResult XboxProbeDiscForAutoBoot(bool inspect);',
+               'XboxDiscProbeResult XboxProbeDiscForAutoBoot(bool inspect);\nbool XboxConsumeDiscEjection();')
+        change(drive, '#include <algorithm>', '#include <algorithm>\n#include <atomic>')
+        change(drive, 'XboxDiscProbeResult XboxProbeDiscForAutoBoot(bool inspect)', '''static std::atomic_bool s_xbox_disc_ejected{false};
+
+        bool XboxConsumeDiscEjection()
+        {
+        	return s_xbox_disc_ejected.exchange(false, std::memory_order_acq_rel);
+        }
+
+        static bool XboxReportsNoMedia(XboxDrive* drive, u8 asc)
+        {
+        	if (asc == 0x3a)
+        		return true;
+
+        	// Some drive bridges provide media status without sense data.
+        	const u8 event_cdb[10] = {0x4A, 1, 0, 0, 0x10, 0, 0, 0, 8, 0};
+        	u8 event[8] = {};
+        	return XboxScsi(drive, event_cdb, 10, event, sizeof(event), 2) == 8 &&
+        		(event[2] & 0x87) == 4 && ((event[5] & 2) == 0 || (event[5] & 1) != 0);
+        }
+
+        XboxDiscProbeResult XboxProbeDiscForAutoBoot(bool inspect)''')
+        change(drive, '''			if (asc == 0x3a) return XboxDiscProbeResult::NoMedia;
+        			// Some bridges omit sense data. Ask for the MMC media status, when supported.
+        			// Only a valid media-class response explicitly reporting no disc re-arms boot.
+        			const u8 event_cdb[10] = {0x4A, 1, 0, 0, 0x10, 0, 0, 0, 8, 0};
+        			u8 event[8] = {};
+        			if (XboxScsi(drive.get(), event_cdb, 10, event, sizeof(event), 2) == 8 &&
+        				(event[2] & 0x87) == 4 && ((event[5] & 2) == 0 || (event[5] & 1) != 0))
+        				return XboxDiscProbeResult::NoMedia;
+        			return XboxDiscProbeResult::Unknown;''',
+        '''			return XboxReportsNoMedia(drive.get(), asc) ? XboxDiscProbeResult::NoMedia : XboxDiscProbeResult::Unknown;''')
+        change(drive, 'ready = XboxScsi(XBOX_DRIVE, test_unit_ready, 6, nullptr, 0) == 0;', '''u8 asc = 0;
+        		ready = XboxScsi(XBOX_DRIVE, test_unit_ready, 6, nullptr, 0, 2, &asc) == 0;
+        		if (!ready && XboxReportsNoMedia(XBOX_DRIVE, asc))
+        			s_xbox_disc_ejected.store(true, std::memory_order_release);''')
+
+        change(header, 'bool ConsumeCrowDiscRetry();', 'bool ConsumeCrowDiscRetry();\n\tvoid SetCrowDiscInserting(bool inserting);')
+        change(ui, '#include <atomic>', '#include <algorithm>\n#include <atomic>')
+        change(ui, 'static std::atomic_bool s_crow_disc_retry{false};', '''static std::atomic_bool s_crow_disc_retry{false};
+        static std::atomic_bool s_crow_disc_inserting{false};
+
+        void FullscreenUI::SetCrowDiscInserting(bool inserting)
+        {
+        	s_crow_disc_inserting.store(inserting, std::memory_order_release);
+        }''')
+        change(ui, '''		const ImVec2 center(display.x * 0.5f, height * 0.42f);
+        		const float radius = LayoutScale(65.0f);
+        		const ImU32 disc = IM_COL32(222, 226, 232, 255);''', '''		const bool inserting = s_crow_disc_inserting.load(std::memory_order_acquire);
+        		static double insertion_start = -1.0;
+        		if (inserting && insertion_start < 0.0)
+        			insertion_start = ImGui::GetTime();
+        		else if (!inserting)
+        			insertion_start = -1.0;
+
+        		const float elapsed = inserting ? static_cast<float>(ImGui::GetTime() - insertion_start) : 0.0f;
+        		const float t = inserting ? std::clamp(elapsed / 0.60f, 0.0f, 1.0f) : 1.0f;
+        		const float remaining = (1.0f - t) * (1.0f - t) * (1.0f - t);
+        		const ImVec2 center(display.x * 0.5f, height * 0.42f - LayoutScale(55.0f) * remaining);
+        		const float radius = LayoutScale(65.0f) * (1.0f - 0.22f * remaining);
+        		const ImU32 disc = inserting ? IM_COL32(170, 224, 255, 255) : IM_COL32(222, 226, 232, 255);''')
+        change(ui, '\t\tconst char* text = "Insert PS2 Game";', '''		if (inserting)
+        		{
+        			const float angle = elapsed * 9.0f;
+        			for (int i = 0; i < 3; i++)
+        			{
+        				const float start = angle + static_cast<float>(i) * 2.0943951f;
+        				dl->PathArcTo(center, radius * 0.90f, start, start + 0.70f, 16);
+        				dl->PathStroke(IM_COL32(92, 190, 246, 255), 0, LayoutScale(2.5f));
+        			}
+        		}
+        		const char* text = inserting ? "Reading PS2 Disc" : "Insert PS2 Game";''')
+
+        change(host, 'static std::chrono::steady_clock::time_point s_auto_disc_next{};', '''static std::chrono::steady_clock::time_point s_auto_disc_next{};
+        static std::chrono::steady_clock::time_point s_auto_disc_boot_at{};
+
+        static void PollXboxDiscEjection(EmuThread& thread)
+        {
+        	const VMState state = VMManager::GetState();
+        	if ((state == VMState::Running || state == VMState::Paused) &&
+        		CDVDsys_GetSourceType() == CDVD_SourceType::Disc && XboxConsumeDiscEjection())
+        	{
+        		s_auto_disc_consumed = false;
+        		thread.shutdownVM(false);
+        	}
+        }''')
+        change(host, '''	using namespace std::chrono;
+        	// Explicit A-button retry''', '''	using namespace std::chrono;
+        	if (s_auto_disc_boot_at != steady_clock::time_point{})
+        	{
+        		if (XboxAutoDiscEligible() && steady_clock::now() < s_auto_disc_boot_at)
+        			return;
+
+        		s_auto_disc_boot_at = {};
+        		FullscreenUI::SetCrowDiscInserting(false);
+        		if (!XboxAutoDiscEligible())
+        			return;
+
+        		s_auto_disc_consumed = true;
+        		FullscreenUI::ConsumeCrowDiscRetry();
+        		VMBootParameters params;
+        		params.filename = "disc:";
+        		params.source_type = CDVD_SourceType::Disc;
+        		thread.startVM(std::move(params));
+        		return;
+        	}
+        	// Explicit A-button retry''')
+        change(host, '''			s_auto_disc_consumed = true; // latch before boot, including a failed BIOS/game startup
+        			VMBootParameters params;
+        			params.filename = "disc:";
+        			params.source_type = CDVD_SourceType::Disc;
+        			thread.startVM(std::move(params));''', '''			s_auto_disc_boot_at = steady_clock::now() + milliseconds(800);
+        			FullscreenUI::SetCrowDiscInserting(true);''')
+        change(host, '''			PollXboxAutoDisc(*this);
+        		VMManager::IdlePollUpdate();''', '''			PollXboxAutoDisc(*this);
+        		PollXboxDiscEjection(*this);
+        		VMManager::IdlePollUpdate();''')
+        change(host, '''	if (const auto thread = UWPHost::GetEmuThread())
+        		thread->processEventQueue();
+        }
+
+        void Host::RunOnCPUThread''', '''	if (const auto thread = UWPHost::GetEmuThread())
+        	{
+        		thread->processEventQueue();
+        		PollXboxDiscEjection(*thread);
+        	}
+        }
+
+        void Host::RunOnCPUThread''')
+        change(host, 'void Host::OnVMStarting()\n{', '''void Host::OnVMStarting()
+        {
+        	XboxConsumeDiscEjection();
+        	s_auto_disc_boot_at = {};
+        	FullscreenUI::SetCrowDiscInserting(false);''')
+        PYTHON
     - name: Restore built-in PS2 game patches
       shell: powershell
       run: |
