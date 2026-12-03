@@ -1,4 +1,4 @@
-name: Build CrowPS2 V6 Jaguar Recompiler (Xbox One SSE4)
+name: Build CrowPS2 V7 Jaguar CPU Pipeline (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -53,6 +53,16 @@ on:
         type: choice
         options: [batched, stock]
         default: batched
+      v7_cpu:
+        description: 'Additional V7 EE/VU/DMA hot-path changes (stock retains V6 engine patches)'
+        type: choice
+        options: [optimized, stock]
+        default: optimized
+      compiler:
+        description: 'MSVC baseline or experimental LLVM Jaguar scheduling with non-AVX SSE4 target'
+        type: choice
+        options: [msvc, clang-jaguar]
+        default: msvc
 permissions:
   contents: read
 jobs:
@@ -84,8 +94,8 @@ jobs:
            	<Identity
           -	  Name="GamerDad.XBSX2ForGameVault"
           -	  Publisher="CN=GamerDad"
-          +	  Name="LocalTest.CrowPS2V6"
-          +	  Publisher="CN=CrowPS2-V6-LocalTest"
+          +	  Name="LocalTest.CrowPS2V7"
+          +	  Publisher="CN=CrowPS2-V7-LocalTest"
            	  Version="2.0.9.23" />
            
            	<Properties>
@@ -110,7 +120,7 @@ jobs:
            				<uap:Extension Category="windows.protocol">
            					<!-- its own link name, so it never competes with the original XBSX2 for "xbsx2:" -->
           -					<uap:Protocol Name="gamevault-xbsx2" />
-          +					<uap:Protocol Name="crowps2-v41" />
+          +					<uap:Protocol Name="crowps2-v7" />
            				</uap:Extension>
            			</Extensions>
            
@@ -1507,7 +1517,7 @@ jobs:
               change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
           # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
           change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.0.0"')
+          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.7.0.0"')
           import base64, io
           from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
           
@@ -2778,6 +2788,150 @@ jobs:
           print('V6 compact JIT and CPU graphics pipeline: '+jit+'/'+pipe)
           PYTHON
           git diff --check
+      - name: Apply V7 EE VU DMA and Jaguar compiler tuning
+        shell: bash
+        env:
+          CROW_V7: ${{ inputs.v7_cpu }}
+          CROW_COMPILER: ${{ inputs.compiler }}
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          import os
+
+          def change(file, old, new, count=1):
+              p=Path(file); d=p.read_bytes(); nl=b'\r\n' if b'\r\n' in d else b'\n'
+              a=old.encode().replace(b'\n',nl); b=new.encode().replace(b'\n',nl)
+              assert d.count(a)==count,(file,old[:100],d.count(a),count)
+              p.write_bytes(d.replace(a,b))
+
+          mode=os.environ.get('CROW_V7','optimized')
+          compiler=os.environ.get('CROW_COMPILER','msvc')
+          assert mode in ('optimized','stock') and compiler in ('msvc','clang-jaguar')
+          if mode=='optimized':
+              # EE: fuse a guest add/sub by a known zero with the existing sign extension.
+              # The register allocation and constant-propagation rules are unchanged.
+              ee='pcsx2/x86/ix86-32/iR5900Arit.cpp'
+              for src,flag,mem in [('T','T','Rt'),('S','S','Rs')]:
+                  old=f'\trecMove{src}toD(info);' if src=='T' else '\trecMoveStoD(info);'
+                  old+='\n\tif (cval != 0)\n\t\txADD(xRegister32(EEREC_D), cval);\n\txMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));'
+                  new=f'''\tif (cval == 0)
+          \t{{
+          \t\tif (info & PROCESS_EE_{flag})
+          \t\t\txMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_{src}));
+          \t\telse
+          \t\t\txMOVSX(xRegister64(EEREC_D), ptr32[&cpuRegs.GPR.r[_{mem}_].UL[0]]);
+          \t\treturn;
+          \t}}
+          '''+(f'\trecMove{src}toD(info);' if src=='T' else '\trecMoveStoD(info);')+'\n\txADD(xRegister32(EEREC_D), cval);\n\txMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));'
+                  change(ee,old,new)
+              change(ee,'''\trecMoveStoD(info);
+          \tif (tval != 0)
+          \t\txSUB(xRegister32(EEREC_D), tval);
+
+          \txMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));''','''\tif (tval == 0)
+          \t{
+          \t\tif (info & PROCESS_EE_S)
+          \t\t\txMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_S));
+          \t\telse
+          \t\t\txMOVSX(xRegister64(EEREC_D), ptr32[&cpuRegs.GPR.r[_Rs_].UL[0]]);
+          \t\treturn;
+          \t}
+          \trecMoveStoD(info);
+          \txSUB(xRegister32(EEREC_D), tval);
+          \txMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));''')
+              # VU: FSAND needs only the requested status bits. Emit tests for the selected
+              # bits, not every status flag followed by an AND. Retain full normalization
+              # for FSOR and other callers, and preserve the I-bit hack's existing behavior.
+              alloc='pcsx2/x86/microVU_Alloc.inl'
+              change(alloc,'// Denormalizes Status Flag; destroys tmp1/tmp2', '''// Specialized FSAND emission: normalize only the bits that survive its mask.
+          __ri void mVUallocSFLAGMasked(const x32& reg, const x32& regT, int fInstance, u32 mask)
+          {
+          \txXOR(reg, reg);
+          \tif (!mask)
+          \t\treturn;
+          \tmVUallocSFLAGa(regT, fInstance);
+          \tif (mask & 0x001) setBitSFLAG(reg, regT, 0x0f00, 0x001);
+          \tif (mask & 0x002) setBitSFLAG(reg, regT, 0xf000, 0x002);
+          \tif (mask & 0x040) setBitSFLAG(reg, regT, 0x000f, 0x040);
+          \tif (mask & 0x080) setBitSFLAG(reg, regT, 0x00f0, 0x080);
+          \tconst u32 upper = (mask << 14) & 0xffff0000u;
+          \tif (upper)
+          \t{
+          \t\txAND(regT, upper);
+          \t\txSHR(regT, 14);
+          \t\txOR(reg, regT);
+          \t}
+          }
+
+          // Denormalizes Status Flag; destroys tmp1/tmp2''')
+              change('pcsx2/x86/microVU_Lower.inl','\t\tmVUallocSFLAGc(reg, gprT1, sFLAG.read);\n\t\txAND(reg, _Imm12_);','\t\tmVUallocSFLAGMasked(reg, gprT1, sFLAG.read, _Imm12_);')
+              # VU allocation: preserve exact LRU victim selection (highest index on ties),
+              # but scan once rather than recursively calling for each eligible register.
+              ir='pcsx2/x86/microVU_IR.h'
+              for name,total,cond,arr in [('findFreeRegRec','xmmTotal','!xmmMap[i].isNeeded','xmmMap'),('findFreeGPRRec','gprTotal','gprMap[i].usable && !gprMap[i].isNeeded','gprMap')]:
+                  old=f'''\tint {name}(int startIdx)
+          \t{{
+          \t\tfor (int i = startIdx; i < {total}; i++)
+          \t\t{{
+          \t\t\tif ({cond})
+          \t\t\t{{
+          \t\t\t\tint x = {name}(i + 1);
+          \t\t\t\tif (x == -1)
+          \t\t\t\t\treturn i;
+          \t\t\t\treturn (({arr}[i].count < {arr}[x].count) ? i : x);
+          \t\t\t}}
+          \t\t}}
+          \t\treturn -1;
+          \t}}'''
+                  new=f'''\tint {name}(int startIdx)
+          \t{{
+          \t\tint best = -1;
+          \t\tfor (int i = startIdx; i < {total}; ++i)
+          \t\t{{
+          \t\t\tif (({cond}) && (best < 0 || {arr}[i].count <= {arr}[best].count))
+          \t\t\t\tbest = i;
+          \t\t}}
+          \t\treturn best;
+          \t}}'''
+                  change(ir,old,new)
+              # Deque move-to-front without erase/push allocation; preserve exact ordering.
+              vu='pcsx2/x86/microVU.cpp'
+              change(vu,'#include "common/StringUtil.h"','#include "common/StringUtil.h"\n#include <algorithm>')
+              change(vu,'\t\t\t\tlist->erase(it);\n\t\t\t\tlist->push_front(quick.prog);','\t\t\t\tstd::rotate(list->begin(), it, it + 1);')
+              # DMA: avoid zero-length second memcpy and specialize one-quadword no-wrap
+              # transfers. Preserve FIFO state and wrap handling, no change to DMA scheduling.
+              sif='pcsx2/Sif.h'
+              change(sif,'''\t\t\tmemcpy(&data[writePos], from, wP0 << 2);
+          \t\t\tmemcpy(&data[0], &from[wP0], wP1 << 2);''','''\t\t\tif (wP0 == 4)
+          \t\t\t\tmemcpy(&data[writePos], from, 16);
+          \t\t\telse if (wP0)
+          \t\t\t\tmemcpy(&data[writePos], from, wP0 << 2);
+          \t\t\tif (wP1)
+          \t\t\t\tmemcpy(&data[0], &from[wP0], wP1 << 2);''')
+              change(sif,'''\t\t\tmemcpy(to, &data[readPos], wP0 << 2);
+          \t\t\tmemcpy(&to[wP0], &data[0], wP1 << 2);''','''\t\t\tif (wP0 == 4)
+          \t\t\t\tmemcpy(to, &data[readPos], 16);
+          \t\t\telse if (wP0)
+          \t\t\t\tmemcpy(to, &data[readPos], wP0 << 2);
+          \t\t\tif (wP1)
+          \t\t\t\tmemcpy(&to[wP0], &data[0], wP1 << 2);''')
+              # Reuse the same single-precision intermediate in the event scheduler.
+              # Keep the original float-to-int conversion at both original sites; PSXCLK
+              # varies in PS1 mode, so do not replace it with a fixed integer factor.
+              sched='pcsx2/R5900.cpp'
+              change(sched,'const int nextIopEventDeta = ((psxRegs.iopNextEventCycle - psxRegs.cycle) * mutiplier);','const float nextIopEventFloat = (psxRegs.iopNextEventCycle - psxRegs.cycle) * mutiplier;\n\tconst int nextIopEventDeta = static_cast<int>(nextIopEventFloat);')
+              change(sched,'cpuSetNextEventDelta(((psxRegs.iopNextEventCycle - psxRegs.cycle) * mutiplier) - EEsCycle);','cpuSetNextEventDelta(nextIopEventFloat - EEsCycle);')
+
+          # Use the upstream Release Clang configuration and tune its scheduler for Jaguar.
+          # Keep the known non-AVX Nehalem ISA baseline; btver2 as -march would enable AVX.
+          if compiler=='clang-jaguar':
+              for file in ('common/vsprops/common.props','3rdparty/3rdparty.props'):
+                  change(file,' -march=nehalem %(AdditionalOptions)',' -march=nehalem -mtune=btver2 -mno-avx -mno-avx2 %(AdditionalOptions)')
+              # UWP project does not select ClangCL on its own; build command selects it
+              # globally for all project references and the packaging project.
+          print('CrowPS2 V7: CPU='+mode+', compiler='+compiler)
+          PYTHON
+          git diff --check
       - name: Cache UWP dependencies
         uses: actions/cache@v4
         with:
@@ -2785,6 +2939,8 @@ jobs:
           key: uwp-sse4-windows-2022-${{ hashFiles('.github/workflows/scripts/uwp/build-dependencies-uwp.bat', '.github/workflows/scripts/common/*.patch') }}
       - name: Build and sign SSE4 package
         shell: powershell
+        env:
+          CROW_COMPILER: ${{ inputs.compiler }}
         run: |
           # Experimental local build. Run in a VS 2022 Developer PowerShell (x64).
           $ErrorActionPreference = 'Stop'
@@ -2801,23 +2957,30 @@ jobs:
               $env:DEBUG = '0'
               Run-Native 'cmd.exe' @('/c','.github\workflows\scripts\uwp\build-dependencies-uwp.bat')
           }
+          $configuration = 'Release'
+          $toolset = 'v143'
+          if ($env:CROW_COMPILER -eq 'clang-jaguar') {
+              $configuration = 'Release Clang'
+              $toolset = 'ClangCL'
+              Write-Host 'Experimental ClangCL build: Jaguar scheduling, non-AVX instruction baseline.'
+          }
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
-          Run-Native 'msbuild.exe' @('PCSX2_qt.sln','/m','/v:m','/p:PlatformToolset=v143','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true')
+          Run-Native 'msbuild.exe' @('PCSX2_qt.sln','/m','/v:m',"/p:PlatformToolset=$toolset","/p:Configuration=$configuration",'/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true')
           # Generate a new local signing certificate; never use the upstream developer's key.
-          $subject = 'CN=CrowPS2-V6-LocalTest'
+          $subject = 'CN=CrowPS2-V7-LocalTest'
           $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } | Sort-Object NotAfter -Descending | Select-Object -First 1
           if (-not $cert) {
               $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
           }
           $out = Join-Path $env:GITHUB_WORKSPACE 'SSE4-AppPackages'
           New-Item -ItemType Directory -Force $out | Out-Null
-          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V6-LocalTest.cer') | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V7-LocalTest.cer') | Out-Null
           $pw = [Guid]::NewGuid().ToString('N')
           $secure = ConvertTo-SecureString $pw -AsPlainText -Force
           $pfx = Join-Path $env:TEMP ('XBSX2-SSE4-' + [Guid]::NewGuid().ToString('N') + '.pfx')
           try {
               Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $secure | Out-Null
-              $arguments = @('PCSX2_qt.sln','/m','/v:m','/nologo','/p:PlatformToolset=v143','/p:Configuration=Release','/p:Platform=x64','/t:pcsx2-uwp','/p:AppxBundle=Always','/p:AppxBundlePlatforms=x64','/p:AppxPackageSigningEnabled=true',"/p:PackageCertificateKeyFile=$pfx","/p:PackageCertificatePassword=$pw","/p:PackageCertificateThumbprint=$($cert.Thumbprint)","/p:AppxPackageDir=$out\",'/p:AppxSymbolPackageEnabled=false')
+              $arguments = @('PCSX2_qt.sln','/m','/v:m','/nologo',"/p:PlatformToolset=$toolset","/p:Configuration=$configuration",'/p:Platform=x64','/t:pcsx2-uwp','/p:AppxBundle=Always','/p:AppxBundlePlatforms=x64','/p:AppxPackageSigningEnabled=true',"/p:PackageCertificateKeyFile=$pfx","/p:PackageCertificatePassword=$pw","/p:PackageCertificateThumbprint=$($cert.Thumbprint)","/p:AppxPackageDir=$out\",'/p:AppxSymbolPackageEnabled=false')
               Run-Native 'msbuild.exe' $arguments
           } finally {
               Remove-Item $pfx -Force -ErrorAction SilentlyContinue
@@ -2827,7 +2990,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-${{ inputs.cpu_jit }}-${{ inputs.cpu_pipeline }}
+          name: CrowPS2-V7-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-${{ inputs.cpu_jit }}-${{ inputs.cpu_pipeline }}-${{ inputs.v7_cpu }}-${{ inputs.compiler }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
