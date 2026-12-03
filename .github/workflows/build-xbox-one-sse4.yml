@@ -1,4 +1,4 @@
-name: Build CrowPS2 V6.19 Performance Bundle (Xbox One SSE4)
+name: Build CrowPS2 V6.19 Raw Performance (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -4135,8 +4135,8 @@ jobs:
         change(vm,'Console.WriteLn(fmt::format("CrowPS2 Adaptive EE: requested cycle rate {}, effective {}", -choice, int(EmuConfig.Speedhacks.EECycleRate)));', '''Console.WriteLn(fmt::format("CrowPS2 Adaptive EE: requested rate {}, skip {}; effective rate {}, skip {}", -(choice % 3), choice / 3, int(EmuConfig.Speedhacks.EECycleRate), int(EmuConfig.Speedhacks.EECycleSkip)));''')
         change(vm,'''const bool ee_requested = enabled && si.GetBoolValue("UI", "CrowAdaptiveEE", false) &&
                 EmuConfig.Speedhacks.EECycleRate == 0 && EmuConfig.Speedhacks.EECycleSkip == 0;''','''const bool timing_default = EmuConfig.Speedhacks.EECycleRate == 0 && EmuConfig.Speedhacks.EECycleSkip == 0;
-            s_crow_ee_rate = enabled && timing_default && si.GetBoolValue("UI", "CrowAdaptiveEE", true);
-            s_crow_ee_skip = enabled && timing_default && si.GetBoolValue("UI", "CrowAdaptiveEESkip", true);
+            s_crow_ee_rate = enabled && timing_default && si.GetBoolValue("UI", "CrowAdaptiveEE", false);
+            s_crow_ee_skip = enabled && timing_default && si.GetBoolValue("UI", "CrowAdaptiveEESkip", false);
             const bool ee_requested = s_crow_ee_rate || s_crow_ee_skip;''')
         change(vm,'if (ee_requested) s_crow_adaptive_key += "_ee_trial";', 'if (ee_requested) s_crow_adaptive_key += fmt::format("_ee_trial_rate{}_skip{}", int(s_crow_ee_rate), int(s_crow_ee_skip));')
         change(vm,'if (old_key != s_crow_adaptive_key)\n    {\n        s_crow_ee_level = 0;', 'if (old_key != s_crow_adaptive_key)\n    {\n        s_crow_ee_blocked = false;\n        s_crow_ee_level = 0;')
@@ -4244,8 +4244,6 @@ jobs:
             bool m_ee = false, m_rate = true, m_skip = false, m_restoring = false;
             std::array<std::array<bool,12>,12> m_recovery_tried{};''')
         change(h,'std::array<bool,4> m_tried{};', 'std::array<bool,12> m_tried{};')
-        for key in ("CrowAdaptiveEE", "CrowAdaptiveEESkip"):
-            change(settings, f'"UI", "{key}", false);', f'"UI", "{key}", true);')
         # Existing CPU-thread callbacks continue to apply changes through normal VM settings path.
         change('pcsx2-uwp/src/UWPHost.cpp','tuner.Start(VMManager::CrowAdaptiveChoice(), VMManager::CrowAdaptiveEEMode());','''tuner.Start(VMManager::CrowAdaptiveChoice(), VMManager::CrowAdaptiveEEMode(),
                             VMManager::CrowAdaptiveEERateEnabled(), VMManager::CrowAdaptiveEESkipEnabled());''')
@@ -4329,7 +4327,7 @@ jobs:
             replace('static __noinline s32 recExecuteBlock(s32 eeCycles)\n{',
                 'static __noinline s32 recExecuteBlock(s32 eeCycles)\n{\n'
                 '#if defined(_WIN32) && !defined(ENABLE_VTUNE)\n'
-                '\treturn reinterpret_cast<s32 (*)(s32)>(iopEnterRecompiledCode)(eeCycles);\n#else')
+                '\treturn reinterpret_cast<s32 (*)(s32)>(const_cast<void*>(iopEnterRecompiledCode))(eeCycles);\n#else')
             replace('\treturn psxRegs.iopBreak + psxRegs.iopCycleEE;\n}',
                 '\treturn psxRegs.iopBreak + psxRegs.iopCycleEE;\n#endif\n}')
         path.write_bytes(data)
