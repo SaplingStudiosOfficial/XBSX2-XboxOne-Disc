@@ -1,4 +1,4 @@
-name: Build CrowPS2 Xbox Hot Paths (Experimental Xbox One SSE4)
+name: Build CrowPS2 Hail Mary 1 with Disc and Graphics Options
 on:
   workflow_dispatch:
     inputs:
@@ -63,16 +63,11 @@ on:
         type: choice
         options: [bundle, deadline-fast, event-inline, full-fast, dma-fast, slice-fast, event-fast, optimized, stock]
         default: bundle
-      ee_engine:
-        description: 'resident adds an alternate compiler for closed EE integer loops'
-        type: choice
-        options: [resident, standard]
-        default: resident
       iop_schedule:
         description: 'Experimental IOP cadence in guest EE cycles. exact uses the normal scheduler.'
         type: choice
         options: [exact, '256', '512', '1024', '1536']
-        default: exact
+        default: '512'
       ee_jit:
         description: 'ee-fast adds jump writeback elision and compact SLTI/SLTIU to V6.13; delay-link = V6.13 control'
         type: choice
@@ -1125,14 +1120,14 @@ jobs:
          	<Identity
         -	  Name="GamerDad.XBSX2ForGameVault"
         -	  Publisher="CN=GamerDad"
-        +	  Name="LocalTest.CrowPS2XboxHotPaths"
+        +	  Name="LocalTest.CrowPS2HailMary"
         +	  Publisher="CN=CrowPS2-V610-LocalTest"
          	  Version="2.0.9.23" />
          
          	<Properties>
         -		<DisplayName>Game Vault · PS2 (XBSX2)</DisplayName>
         -		<PublisherDisplayName>Skitzelles</PublisherDisplayName>
-        +		<DisplayName>CrowPS2 Hail Mary Regions</DisplayName>
+        +		<DisplayName>CrowPS2 Hail Mary</DisplayName>
         +		<PublisherDisplayName>Local Test Build</PublisherDisplayName>
          		<Logo>Assets\StoreLogo.png</Logo>
          	</Properties>
@@ -1142,7 +1137,7 @@ jobs:
          
          			<uap:VisualElements
         -			  DisplayName="Game Vault · PS2 (XBSX2)"
-        +			  DisplayName="CrowPS2 Hail Mary Regions"
+        +			  DisplayName="CrowPS2 Hail Mary"
          			  Description="XBSX2 (PlayStation 2 emulator by SternXD, based on PCSX2) built for Game Vault: plays from any USB drive and from the console's disc drive"
          			  Square150x150Logo="Assets\Square150x150Logo.png"
          			  Square44x44Logo="Assets\Square44x44Logo.png"
@@ -1151,7 +1146,7 @@ jobs:
          				<uap:Extension Category="windows.protocol">
          					<!-- its own link name, so it never competes with the original XBSX2 for "xbsx2:" -->
         -					<uap:Protocol Name="gamevault-xbsx2" />
-        +					<uap:Protocol Name="crowps2-hail-mary-regions" />
+        +					<uap:Protocol Name="crowps2-hail-mary" />
          				</uap:Extension>
          			</Extensions>
          
@@ -2524,7 +2519,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.1.0.0"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.1.0"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -4629,272 +4624,6 @@ jobs:
         print(f'Hail Mary: experimental IOP scheduling interval {budget} guest EE cycles')
         PYTHON
         git diff --check
-    - name: Add register-resident EE loop compiler
-      if: inputs.ee_engine == 'resident'
-      shell: bash
-      run: |
-        cat > pcsx2/x86/ix86-32/CrowResidentLoop.inl <<'CROW_ENGINE'
-        // A closed integer loop has no helper calls or guest memory effects. Its
-        // working set stays in host registers until control leaves the region.
-        static bool CrowCompileResidentLoop(u32 start, u32 end)
-        {
-            if (end - start < 12 || end - start > 72 || ((start ^ (end - 1)) & ~0xfffu) ||
-                HWADDR(start) >= Ps2MemSize::ExposedRam ||
-                EmuConfig.Gamefixes.GoemonTlbHack || EmuConfig.Speedhacks.EECycleRate ||
-                EmuConfig.Speedhacks.EECycleSkip || (EmuConfig.Speedhacks.WaitLoop && s_nBlockFF) ||
-                (EmuConfig.EnablePatches && Patch::HasActiveDynamicPatches()))
-                return false;
-
-            const u32 branchPc = end - 8;
-            const u32 branch = memRead32(branchPc);
-            const u32 branchOp = branch >> 26;
-            if ((branchOp != 4 && branchOp != 5) || memRead32(end - 4) != 0 ||
-                branchPc + 4 + static_cast<s32>(static_cast<s16>(branch)) * 4 != start)
-                return false;
-
-            const xRegister64 hosts[] = {r8, r9, r10, r11, rdx};
-            int slots[32];
-            for (int& slot : slots)
-                slot = -1;
-            unsigned used = 0;
-            u32 written = 0;
-            const auto addReg = [&](u32 reg) {
-                if (reg && slots[reg] < 0)
-                {
-                    if (used >= sizeof(hosts) / sizeof(hosts[0]))
-                        return false;
-                    slots[reg] = used++;
-                }
-                return true;
-            };
-
-            u32 ops[16]{};
-            unsigned count = 0;
-            u32 cycles = 0;
-            for (u32 addr = start; addr < end; addr += 4)
-            {
-                if (isBreakpointNeeded(addr) || isMemcheckNeeded(addr))
-                    return false;
-                const u32 op = memRead32(addr);
-                cycles += op ? GetInstruction(op).cycles : 9;
-                if (addr >= branchPc || !op)
-                    continue;
-                const u32 type = op >> 26;
-                if (type != 9 && type != 25 && type != 12 && type != 13 && type != 14)
-                    return false;
-                const u32 rs = (op >> 21) & 31;
-                const u32 rt = (op >> 16) & 31;
-                if (rt)
-                {
-                    if (!addReg(rs) || !addReg(rt))
-                        return false;
-                    written |= 1u << rt;
-                    ops[count++] = op;
-                }
-            }
-            const u32 lhs = (branch >> 21) & 31;
-            const u32 rhs = (branch >> 16) & 31;
-            if (!written || !addReg(lhs) || !addReg(rhs))
-                return false;
-
-            // All gates run before emission, so rejection leaves the original compiler intact.
-            s_nBlockCycles = cycles * (2 - ((cpuRegs.CP0.n.Config >> 18) & 1u));
-            const u32 charge = scaleblockcycles();
-            const auto host = [&](u32 reg) -> xRegister64 { return reg ? hosts[slots[reg]] : rcx; };
-            for (u32 reg = 1; reg < 32; ++reg)
-                if (slots[reg] >= 0)
-                    xMOV(host(reg), ptr64[&cpuRegs.GPR.r[reg].UD[0]]);
-            xXOR(ecx, ecx);
-            xMOV(rax, ptr64[&cpuRegs.cycle]);
-
-            u8* loop = xGetPtr();
-            for (unsigned i = 0; i < count; ++i)
-            {
-                const u32 op = ops[i];
-                const auto src = host((op >> 21) & 31);
-                const auto dst = host((op >> 16) & 31);
-                const auto dst32 = xRegister32(dst.GetId());
-                const s32 imm = static_cast<s16>(op);
-                switch (op >> 26)
-                {
-                    case 9:
-                        xLEA(dst32, ptr[xAddressReg(src.GetId()) + static_cast<sptr>(imm)], true);
-                        xMOVSX(dst, dst32);
-                        break;
-                    case 25:
-                        xLEA(dst, ptr[xAddressReg(src.GetId()) + static_cast<sptr>(imm)], true);
-                        break;
-                    case 12:
-                        xMOV(dst, src);
-                        xAND(dst32, op & 0xffff);
-                        break;
-                    case 13:
-                        xMOV(dst, src);
-                        xOR(dst, op & 0xffff);
-                        break;
-                    case 14:
-                        xMOV(dst, src);
-                        xXOR(dst, op & 0xffff);
-                        break;
-                }
-            }
-
-            xADD(rax, charge);
-            xCMP(host(lhs), host(rhs));
-            xForwardJump32 fallthrough(branchOp == 4 ? Jcc_NotEqual : Jcc_Equal);
-            xCMP(rax, ptr64[&cpuRegs.nextEventCycle]);
-            xJS(loop);
-
-            const auto commit = [&](u32 guestPc) {
-                for (u32 reg = 1; reg < 32; ++reg)
-                    if (written & (1u << reg))
-                        xMOV(ptr64[&cpuRegs.GPR.r[reg].UD[0]], host(reg));
-                xMOV(ptr64[&cpuRegs.cycle], rax);
-                xMOV(ptr32[&cpuRegs.pc], guestPc);
-            };
-            commit(start);
-            xJMP(DispatcherEvent);
-            fallthrough.SetTarget();
-            commit(end);
-            xCMP(rax, ptr64[&cpuRegs.nextEventCycle]);
-            xJS(DispatcherReg);
-            xJMP(DispatcherEvent);
-            pc = end;
-            g_branch = 1;
-            return true;
-        }
-        CROW_ENGINE
-        python - <<'PYTHON'
-        from pathlib import Path
-
-        def change(file, old, new):
-            p = Path(file)
-            d = p.read_bytes()
-            nl = b'\r\n' if b'\r\n' in d else b'\n'
-            a = old.encode().replace(b'\n', nl)
-            b = new.encode().replace(b'\n', nl)
-            assert d.count(a) == 1, (file, old)
-            p.write_bytes(d.replace(a,b))
-
-        change('pcsx2/Patch.h', '\textern void ApplyDynamicPatches(u32 pc);',
-            '\textern void ApplyDynamicPatches(u32 pc);\n\tbool HasActiveDynamicPatches();')
-        change('pcsx2/Patch.cpp', 'void Patch::ApplyDynamicPatches(u32 pc)', '''bool Patch::HasActiveDynamicPatches()
-        {
-        \treturn !s_active_pnach_dynamic_patches.empty() || !s_active_gamedb_dynamic_patches.empty();
-        }
-
-        void Patch::ApplyDynamicPatches(u32 pc)''')
-        ee = 'pcsx2/x86/ix86-32/iR5900.cpp'
-        change(ee, 'static void recRecompile(const u32 startpc)\n{',
-            '#include "CrowResidentLoop.inl"\n\nstatic void recRecompile(const u32 startpc)\n{')
-        change(ee, '\tif (doRecompilation)\n\t{',
-            '\tif (doRecompilation && !CrowCompileResidentLoop(startpc, s_nEndBlock))\n\t{')
-        PYTHON
-        git diff --check
-    - name: Optimize zero padding in VIF transfers
-      shell: bash
-      run: |
-        python - <<'PYTHON'
-        from pathlib import Path
-
-        path = Path('pcsx2/Vif_Transfer.cpp')
-        source = path.read_text()
-        old = '''\t\tif(!vifX.cmd) { // Get new VifCode
-        '''
-        new = '''\t\t// Empty-queue padding has no command side effects. Leave the last
-        \t\t// NOP to the handler, which checks the following command for MSKPATH3.
-        \t\tif (!vifX.cmd && !vifX.pass && !vifX.irq && !vifX.queued_program &&
-        \t\t\tpSize > 1 && data[0] == 0 && data[1] == 0 &&
-        \t\t\t!(IsDevBuild && TraceLogging.EE.VIFcode.IsActive()))
-        \t\t{
-        \t\t\tu32 padding = 1;
-        \t\t\twhile (padding + 1 < pSize && data[padding + 1] == 0)
-        \t\t\t\t++padding;
-        \t\t\tdata += padding;
-        \t\t\tpSize -= padding;
-        \t\t}
-
-        ''' + old
-        assert source.count(old) == 1, 'Unexpected VIF transfer loop'
-        path.write_text(source.replace(old, new))
-        PYTHON
-    - name: Fuse VIF UNPACK command and payload dispatch
-      shell: bash
-      run: |
-        python - . <<'PYTHON'
-        from pathlib import Path
-        import sys
-
-        root = Path(sys.argv[1])
-        vif = root / "pcsx2/Vif_Transfer.cpp"
-
-        def replace(source, old, new):
-            assert source.count(old) == 1, old
-            return source.replace(old, new)
-
-        vif_text = vif.read_text()
-        vif_text = replace(vif_text, '#include "Vif_Dynarec.h"\n', '#include "Vif_Dynarec.h"\n#include "Vif_Unpack.h"\n')
-        vif_text = replace(vif_text, '\t\tret = vifCmdHandler[idx][vifX.cmd & 0x7f](vifX.pass, data);', '''\t\tconst u32 command = vifX.cmd & 0x7f;
-        \t\t// UNPACK is common in geometry DMA. Use the format table to retain
-        \t\t// the normal invalid-opcode handler, including interrupt handling.
-        \t\tif (command >= 0x60 && nVifT[command & 0xf] != 0 && vifX.pass <= 1)
-        \t\t{
-        \t\t\tif (vifX.pass == 0)
-        \t\t\t{
-        \t\t\t\tvifUnpackSetup<idx>(data);
-        \t\t\t\t++data;
-        \t\t\t\t--pSize;
-        \t\t\t\tif (pSize == 0)
-        \t\t\t\t\tcontinue;
-        \t\t\t}
-        \t\t\tret = nVifUnpack<idx>(reinterpret_cast<const u8*>(data));
-        \t\t}
-        \t\telse
-        \t\t\tret = vifCmdHandler[idx][command](vifX.pass, data);''')
-        # Keep the setup stage's stall check and warning in the common loop tail.
-        vif_text = replace(vif_text, '''\t\t\t\tif (pSize == 0)
-        \t\t\t\t\tcontinue;
-        \t\t\t}
-        \t\t\tret = nVifUnpack<idx>(reinterpret_cast<const u8*>(data));''', '''\t\t\t\tret = 0;
-        \t\t\t\tif (pSize != 0 && !vifX.vifstalled.enabled &&
-        \t\t\t\t\t(vifX.cmd & 0x7f) == command && vifX.pass == 1)
-        \t\t\t\t\tret = nVifUnpack<idx>(reinterpret_cast<const u8*>(data));
-        \t\t\t}
-        \t\t\telse
-        \t\t\t\tret = nVifUnpack<idx>(reinterpret_cast<const u8*>(data));''')
-
-        vif.write_text(vif_text)
-        PYTHON
-    - name: Collapse future EE DMA scans to one deadline
-      if: inputs.ee_cpu == 'deadline-fast' || inputs.ee_cpu == 'bundle'
-      shell: bash
-      run: |
-        python - . <<'PYTHON'
-        from pathlib import Path
-        ee = Path("pcsx2/R5900.cpp")
-        def replace(source, old, new):
-            assert source.count(old) == 1, old
-            return source.replace(old, new)
-
-        ee_text = ee.read_text()
-        start = ee_text.index('\tif (canCache && !handled && cpuRegs.interrupt == pending)')
-        end = ee_text.index('\n\tif ((cpuRegs.interrupt', start)
-        old = ee_text[start:end]
-        new = old.replace('if (canCache && !handled && cpuRegs.interrupt == pending)', 'if (canCache)')
-        new = replace(new, '\t\tif (earliest <= safeHorizon)\n\t\t\tcrowDmaDeadline = {cpuRegs.cycle, static_cast<s32>(earliest), pending};', '''\t\tif (earliest <= safeHorizon)
-        \t\t{
-        \t\t\t// All channels are in the future. One deadline update replaces
-        \t\t\t// the ordered callback scan, which would only schedule timers.
-        \t\t\tconst s32 delay = static_cast<s32>(earliest);
-        \t\t\tcrowDmaDeadline = {cpuRegs.cycle, delay, pending};
-        \t\t\tcpuSetNextEventDelta(delay);
-        \t\t\treturn ((pending & 0x1FFFF) & ~cpuRegs.dmastall) != 0;
-        \t\t}''')
-        ee_text = replace(ee_text, old, '')
-        ee_text = replace(ee_text, '\tbool handled = false;\n\teeRunInterruptScan = INT_RUNNING;', new + '\n\tbool handled = false;\n\teeRunInterruptScan = INT_RUNNING;')
-
-        ee.write_text(ee_text)
-        PYTHON
     - name: Restore manual EE timing in Xbox Options
       shell: bash
       run: |
@@ -5261,22 +4990,6 @@ jobs:
         	s_auto_disc_boot_at = {};
         	FullscreenUI::SetCrowDiscInserting(false);''')
         PYTHON
-    - name: Restore built-in PS2 game patches
-      shell: powershell
-      run: |
-        $ErrorActionPreference = 'Stop'
-        $patches = Join-Path $PWD 'bin/resources/patches.zip'
-        Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/PCSX2/pcsx2_patches/releases/latest/download/patches.zip' -OutFile $patches
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $archive = [IO.Compression.ZipFile]::OpenRead($patches)
-        try {
-            if ($archive.Entries.Count -eq 0) { throw 'Built-in patch archive is empty' }
-        } finally {
-            $archive.Dispose()
-        }
-        $packageResources = Join-Path $PWD 'pcsx2-uwp/resources'
-        New-Item -ItemType Directory -Force $packageResources | Out-Null
-        Copy-Item $patches (Join-Path $packageResources 'patches.zip')
     - name: Configure Jaguar hybrid compiler
       if: inputs.compiler != 'msvc'
       shell: bash
@@ -5426,13 +5139,13 @@ jobs:
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-Xbox-Hot-Paths-build-diagnostics-${{ github.run_id }}
+        name: CrowPS2-Hail-Mary-build-diagnostics-${{ github.run_id }}
         path: CrowBuildDiagnostics/
         if-no-files-found: ignore
     - name: Upload matching executable and debugging symbols
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-Xbox-Hot-Paths-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
+        name: CrowPS2-Hail-Mary-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
         path: |
           build/lib-*/pcsx2-uwp*.exe
           build/lib-*/pcsx2-uwp*.pdb
@@ -5442,7 +5155,7 @@ jobs:
     - name: Upload installable packages only
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-Xbox-Hot-Paths-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-${{ inputs.ee_engine }}-iop-${{ inputs.iop_schedule }}-${{ inputs.cpu_pipeline }}
+        name: CrowPS2-Hail-Mary-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-iop-${{ inputs.iop_schedule }}-${{ inputs.cpu_pipeline }}
         path: |
           SSE4-AppPackages/**/*.appx
           SSE4-AppPackages/**/*.appxbundle
