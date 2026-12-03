@@ -1,4 +1,4 @@
-name: Build CrowPS2 V6.4.2 Jaguar Hybrid (Xbox One SSE4)
+name: Build CrowPS2 V6.5 GS CPU (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -53,6 +53,11 @@ on:
         type: choice
         options: [batched, stock]
         default: stock
+      gs_cpu:
+        description: 'GS CPU optimization: packed fixed-point vertex trace and in-place transfer tracking; stock is the control'
+        type: choice
+        options: [packed, stock]
+        default: packed
 permissions:
   contents: read
 jobs:
@@ -84,8 +89,8 @@ jobs:
            	<Identity
           -	  Name="GamerDad.XBSX2ForGameVault"
           -	  Publisher="CN=GamerDad"
-          +	  Name="LocalTest.CrowPS2V642"
-          +	  Publisher="CN=CrowPS2-V642-LocalTest"
+          +	  Name="LocalTest.CrowPS2V65"
+          +	  Publisher="CN=CrowPS2-V65-LocalTest"
            	  Version="2.0.9.23" />
            
            	<Properties>
@@ -1507,7 +1512,7 @@ jobs:
               change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
           # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
           change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.4.2"')
+          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.5.0"')
           import base64, io
           from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
           
@@ -2708,7 +2713,73 @@ jobs:
           print('V6.1 recovery: stock JIT; CPU graphics pipeline: '+pipe)
           PYTHON
           git diff --check
-      - name: Configure Jaguar hybrid compiler (V6.1 engine unchanged)
+      - name: Apply V6.5 GS CPU optimization (no JIT changes)
+        shell: bash
+        env:
+          CROW_GS_CPU: ${{ inputs.gs_cpu }}
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          import os
+
+          def change(file, old, new):
+              p=Path(file); d=p.read_bytes(); nl=b'\r\n' if b'\r\n' in d else b'\n'
+              a=old.encode().replace(b'\n',nl); b=new.encode().replace(b'\n',nl)
+              assert d.count(a)==1,(file,old[:100],d.count(a))
+              p.write_bytes(d.replace(a,b))
+
+          mode=os.environ.get('CROW_GS_CPU','packed')
+          assert mode in ('stock','packed')
+          if mode=='packed':
+              f='pcsx2/GS/Renderers/Common/GSVertexTraceFMM.cpp'
+              change(f, '''\tGSVector4 tmax = s_minmax.yyyy();
+          \tGSVector4i tnan''', '''\tGSVector4 tmax = s_minmax.yyyy();
+          \t// UV coordinates are unsigned 16-bit values. Reduce in packed integer lanes
+          \t// and widen only once per draw; floating ST/Q and NaN handling stay unchanged.
+          \tGSVector4i uvmin = GSVector4i::xffffffff();
+          \tGSVector4i uvmax = GSVector4i::zero();
+          \tGSVector4i tnan''')
+              change(f,'[&tmin, &tmax, &cmin, &cmax, &pmin, &pmax, &tnan]', '[&tmin, &tmax, &uvmin, &uvmax, &cmin, &cmax, &pmin, &pmax, &tnan]')
+              change(f,'''\t\tif (tme)
+          \t\t{
+          \t\t\tif (!fst)''','''\t\tconst GSVector4i xyzf0(v0.m[1]);
+          \t\tconst GSVector4i xyzf1(v1.m[1]);
+          \t\tif (tme)
+          \t\t{
+          \t\t\tif (!fst)''')
+              change(f,'''\t\t\t\tGSVector4i uv0(v0.m[1]);
+          \t\t\t\tGSVector4i uv1(v1.m[1]);
+
+          \t\t\t\tGSVector4 st0 = GSVector4(uv0.uph16()).xyxy();
+          \t\t\t\tGSVector4 st1 = GSVector4(uv1.uph16()).xyxy();
+
+          \t\t\t\ttmin = tmin.min(st0.min(st1));
+          \t\t\t\ttmax = tmax.max(st0.max(st1));''','''\t\t\t\tuvmin = uvmin.min_u16(xyzf0.min_u16(xyzf1));
+          \t\t\t\tuvmax = uvmax.max_u16(xyzf0.max_u16(xyzf1));''')
+              change(f,'''\t\tGSVector4i xyzf0(v0.m[1]);
+          \t\tGSVector4i xyzf1(v1.m[1]);
+
+          \t\tGSVector4i xy0''','''\t\tGSVector4i xy0''')
+              change(f,'''\t\tif (fst)
+          \t\t{
+          \t\t\ts = GSVector4(1.0f / 16, 1.0f).xxyy();''','''\t\tif (fst)
+          \t\t{
+          \t\t\t// The upper half contains U,V,FOG; xyxy selects only U,V.
+          \t\t\t// All u16 values are exactly representable as float.
+          \t\t\ttmin = GSVector4(uvmin.uph16()).xyxy();
+          \t\t\ttmax = GSVector4(uvmax.uph16()).xyxy();
+          \t\t\ts = GSVector4(1.0f / 16, 1.0f).xxyy();''')
+              # These are vector elements with no destructor side effects. Update the last
+              # record in place; keep all its original fields and ordering.
+              f='pcsx2/GS/GSState.cpp'
+              for indent in ('\t\t\t','\t\t'):
+                  old='\n'.join(indent+x for x in ('GSUploadQueue transfer = m_draw_transfers.back();','m_draw_transfers.pop_back();','transfer.rect = transfer.rect.runion(r);','transfer.draw = s_n;','m_draw_transfers.push_back(transfer);'))
+                  new='\n'.join(indent+x for x in ('GSUploadQueue& transfer = m_draw_transfers.back();','transfer.rect = transfer.rect.runion(r);','transfer.draw = s_n;'))
+                  change(f,old,new)
+          print('CrowPS2 V6.5 GS CPU mode:',mode)
+          PYTHON
+          git diff --check
+      - name: Configure Jaguar hybrid compiler (stock JIT retained)
         if: inputs.compiler != 'msvc'
         shell: bash
         env:
@@ -2773,8 +2844,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'clang-cl version check failed.' }
           $flags = @('/clang:-march=nehalem','/clang:-mno-avx','/clang:-mno-avx2','/clang:-mno-fma','/clang:-mno-bmi','/clang:-mno-bmi2')
           if ($env:CROW_COMPILER -eq 'clang-jaguar') { $flags += '/clang:-mtune=btver2' }
-          $probe = Join-Path $env:RUNNER_TEMP 'crow642-isa.cpp'
-          $obj = Join-Path $env:RUNNER_TEMP 'crow642-isa.obj'
+          $probe = Join-Path $env:RUNNER_TEMP 'crow65-isa.cpp'
+          $obj = Join-Path $env:RUNNER_TEMP 'crow65-isa.obj'
           @'
           #include "CrowJaguarBuildGuard.h"
           int crow_probe(int a, int b) {
@@ -2817,7 +2888,7 @@ jobs:
               if (-not $env:CROW_LLVM_DIR) { throw 'Missing verified LLVM installation path.' }
               $toolArgs = @('/p:DefaultPlatformToolset=v143','/p:WholeProgramOptimization=false',"/p:LLVMInstallDir=$($env:CROW_LLVM_DIR.TrimEnd('\'))/")
           } elseif ($env:CROW_COMPILER -ne 'msvc') { throw 'Unknown compiler mode.' }
-          Write-Host "CrowPS2 V6.4.2: $env:CROW_COMPILER / Release / x64"
+          Write-Host "CrowPS2 V6.5: $env:CROW_COMPILER / Release / x64"
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' (@('PCSX2_qt.sln','/m','/v:m','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true',"/flp:logfile=$diag\restore-errors.txt;errorsonly") + $toolArgs)
           # Inspect evaluated toolsets before committing to a full compilation.
@@ -2832,14 +2903,14 @@ jobs:
               }
           }
           # Generate a new local signing certificate; never use the upstream developer's key.
-          $subject = 'CN=CrowPS2-V642-LocalTest'
+          $subject = 'CN=CrowPS2-V65-LocalTest'
           $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } | Sort-Object NotAfter -Descending | Select-Object -First 1
           if (-not $cert) {
               $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
           }
           $out = Join-Path $env:GITHUB_WORKSPACE 'SSE4-AppPackages'
           New-Item -ItemType Directory -Force $out | Out-Null
-          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V642-LocalTest.cer') | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V65-LocalTest.cer') | Out-Null
           $pw = [Guid]::NewGuid().ToString('N')
           $secure = ConvertTo-SecureString $pw -AsPlainText -Force
           $pfx = Join-Path $env:TEMP ('XBSX2-SSE4-' + [Guid]::NewGuid().ToString('N') + '.pfx')
@@ -2857,13 +2928,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.4.2-build-diagnostics-${{ github.run_id }}
+          name: CrowPS2-V6.5-build-diagnostics-${{ github.run_id }}
           path: CrowBuildDiagnostics/
           if-no-files-found: ignore
       - name: Upload matching executable and debugging symbols
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.4.2-debug-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
+          name: CrowPS2-V6.5-debug-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
           path: |
             build/lib-*/pcsx2-uwp*.exe
             build/lib-*/pcsx2-uwp*.pdb
@@ -2873,7 +2944,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.4.2-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
+          name: CrowPS2-V6.5-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
