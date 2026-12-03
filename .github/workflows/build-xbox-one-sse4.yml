@@ -1,4 +1,4 @@
-name: Build CrowPS2 V6.12 EE Block Linking (Xbox One SSE4)
+name: Build CrowPS2 V6.13 EE Delay-Slot Linking (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -64,10 +64,10 @@ on:
         options: [optimized, stock]
         default: optimized
       ee_jit:
-        description: 'link-logic = V6.11 cache-logic + known register-jump linking; link = repaired emitter + linking only; cache-logic = V6.11 control; earlier modes unchanged'
+        description: 'delay-link = V6.12 link-logic + known-target linking with unswapped delay slots; link-logic = V6.12 control'
         type: choice
-        options: [link-logic, link, cache-logic, cache, memory-logic, memory, compact-logic, repaired, compact-imm, stock]
-        default: link-logic
+        options: [delay-link, link-logic, link, cache-logic, cache, memory-logic, memory, compact-logic, repaired, compact-imm, stock]
+        default: delay-link
 permissions:
   contents: read
 jobs:
@@ -97,7 +97,7 @@ jobs:
               p.write_bytes(d.replace(a,b))
 
           mode=os.environ.get('CROW_EE_JIT','repaired')
-          assert mode in ('stock','repaired','compact-imm','compact-logic','memory','memory-logic','cache','cache-logic','link','link-logic')
+          assert mode in ('stock','repaired','compact-imm','compact-logic','memory','memory-logic','cache','cache-logic','link','link-logic','delay-link')
           if mode!='stock':
               f='common/emitter/x86emitter.cpp'
               # A single reduced register is in Index, but REX.B (not REX.X) extends it.
@@ -150,7 +150,7 @@ jobs:
           		recMoveStoT64(info);
           		xADD(xRegister64(EEREC_T), _Imm_);
           	}''')
-          if mode in ('compact-logic','memory-logic','cache-logic','link-logic'):
+          if mode in ('compact-logic','memory-logic','cache-logic','link-logic','delay-link'):
               # No LEA changes, allocator changes, guest timing changes or BMI/AVX.
               f='pcsx2/x86/ix86-32/iR5900AritImm.cpp'
               change(f, '\t\trecMoveStoT64(info);\n\t\txOP(xRegister64(EEREC_T), _ImmU_);', '''		if (op == LogicalOp::AND)
@@ -190,8 +190,8 @@ jobs:
           from pathlib import Path
           import os
           mode=os.environ['CROW_EE_JIT']
-          assert mode in ('memory','memory-logic','compact-logic','repaired','compact-imm','stock','cache','cache-logic','link','link-logic')
-          if mode not in ('memory','memory-logic','cache-logic','link-logic'):
+          assert mode in ('memory','memory-logic','compact-logic','repaired','compact-imm','stock','cache','cache-logic','link','link-logic','delay-link')
+          if mode not in ('memory','memory-logic','cache-logic','link-logic','delay-link'):
               print('V6.10: original address calculation retained')
               raise SystemExit(0)
           p=Path('pcsx2/x86/ix86-32/iR5900LoadStore.cpp')
@@ -260,7 +260,7 @@ jobs:
           from pathlib import Path
           import os
           mode=os.environ['CROW_EE_JIT']
-          if mode not in ('cache-logic','cache','link-logic'):
+          if mode not in ('cache-logic','cache','link-logic','delay-link'):
               print('V6.11: original register eviction retained')
               raise SystemExit(0)
           def change(file,old,new):
@@ -345,7 +345,7 @@ jobs:
           git diff --check
       - name: Test V6.11 actual allocator selection with mock register state
         shell: bash
-        if: inputs.ee_jit == 'cache' || inputs.ee_jit == 'cache-logic' || inputs.ee_jit == 'link-logic'
+        if: inputs.ee_jit == 'cache' || inputs.ee_jit == 'cache-logic' || inputs.ee_jit == 'link-logic' || inputs.ee_jit == 'delay-link'
         run: |
           python - <<'PYTHON'
           from pathlib import Path
@@ -432,7 +432,7 @@ jobs:
           from pathlib import Path
           import os
           mode=os.environ.get('CROW_EE_JIT','cache-logic')
-          if mode not in ('link','link-logic'):
+          if mode not in ('link','link-logic','delay-link'):
               print('V6.12: original register-jump dispatch retained')
               raise SystemExit(0)
           def change(file, old, new, count=1):
@@ -448,7 +448,7 @@ jobs:
           change(f,'static void iBranchTest(u32 newpc)\n','static void iBranchTest(u32 newpc, bool allow_waitloop)\n')
           change(f,'if (EmuConfig.Speedhacks.WaitLoop && s_nBlockFF && newpc == s_branchTo)','if (allow_waitloop && EmuConfig.Speedhacks.WaitLoop && s_nBlockFF && newpc == s_branchTo)')
           change(f,'// Branch to a runtime variable target', '''// V6.12: constant-propagated register jumps can use the existing static link.
-          // Only called after the original safe delay-slot swap. Do not introduce the
+          // Only called after the delay slot has been emitted. Do not introduce the
           // immediate-branch wait-loop shortcut or skip the normal event scheduler.
           bool CrowSetKnownBranchReg(u32 imm)
           {
@@ -492,9 +492,150 @@ jobs:
           print('V6.12: known JR/JALR targets hard-linked; shared cold dispatcher; event and invalidation paths retained')
           PYTHON
           git diff --check
+      - name: Apply V6.13 EE unswapped delay-slot linking
+        shell: bash
+        env:
+          CROW_EE_JIT: ${{ inputs.ee_jit }}
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          import os
+
+          if os.environ['CROW_EE_JIT'] != 'delay-link':
+              raise SystemExit(0)
+
+          path = Path('pcsx2/x86/ix86-32/iR5900Jump.cpp')
+          data = path.read_bytes()
+          nl = b'\r\n' if b'\r\n' in data else b'\n'
+          text = data.decode().replace('\r\n', '\n')
+
+          def change(old, new, count=1):
+              global text
+              assert text.count(old) == count, (old, text.count(old))
+              text = text.replace(old, new)
+
+          # Capture before the delay slot and before JALR writes its destination.
+          # Zero is also the rejected-target sentinel in CrowSetKnownBranchReg.
+          change('\tif (!swap)\n\t{\n\t\tconst int wbreg', '''\tconst u32 knownTarget = (!swap && !EmuConfig.Gamefixes.GoemonTlbHack && GPR_IS_CONST1(_Rs_))
+          \t\t? g_cpuConstRegs[_Rs_].UL[0] : 0;
+          \tif (!swap)
+          \t{
+          \t\tconst int wbreg''')
+          change('\tint wbreg = -1;', '''\tconst u32 knownTarget = (!swap && !EmuConfig.Gamefixes.GoemonTlbHack && GPR_IS_CONST1(_Rs_))
+          \t\t? g_cpuConstRegs[_Rs_].UL[0] : 0;
+          \tint wbreg = -1;''')
+          # Preserve the writeback register while emitting the delay slot. Release it
+          # before the branch helper flushes the allocator, as SetBranchReg would.
+          change('''\t\t// the next instruction may have flushed the register.. so reload it if so.
+          \t\tif (x86regs[wbreg].inuse && x86regs[wbreg].type == X86TYPE_PCWRITEBACK)
+          \t\t{
+          \t\t\txMOV(eax, xRegister32(wbreg));
+          \t\t\tx86regs[wbreg].inuse = 0;
+          \t\t}''', '''\t\tconst bool writebackLive = x86regs[wbreg].inuse && x86regs[wbreg].type == X86TYPE_PCWRITEBACK;
+          \t\tif (writebackLive)
+          \t\t\tx86regs[wbreg].inuse = 0;
+          \t\tif (knownTarget && CrowSetKnownBranchReg(knownTarget))
+          \t\t\treturn;
+
+          \t\tif (writebackLive)
+          \t\t{
+          \t\t\txMOV(eax, xRegister32(wbreg));
+          \t\t}''', 2)
+          path.write_bytes(text.encode().replace(b'\n', nl))
+          print('V6.13: enabled known-target linking after unswapped JR/JALR delay slots')
+          PYTHON
+          git diff --check
+      - name: Test V6.13 JR and JALR delay-slot target capture
+        if: inputs.ee_jit == 'delay-link'
+        shell: bash
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import subprocess
+
+          src = Path('pcsx2/x86/ix86-32/iR5900Jump.cpp').read_text()
+          start = src.index('void recJR()')
+          jumps = src[start:src.index('#endif', start)]
+          pre = r'''
+          #include <cassert>
+          #include <cstdint>
+          using u32 = std::uint32_t;
+          using u64 = std::uint64_t;
+          enum eeOpcode { JR, JALR };
+          namespace EE { struct ProfilerStub { void EmitOp(eeOpcode) {} }; ProfilerStub Profiler; }
+          static struct { struct { bool GoemonTlbHack; } Gamefixes; } EmuConfig;
+          static union Reg { u32 UL[2]; u64 UD[1]; } g_cpuConstRegs[32];
+          static struct { struct { Reg r[32]; } GPR; u32 pcWriteback; } cpuRegs;
+          static unsigned rs = 3, rd = 3;
+          static bool isJalr;
+          #define _Rs_ rs
+          #define _Rd_ rd
+          static bool isConst, spill, slotRan, linked, dynamic;
+          static u32 target, pc = 0x2000;
+          static constexpr bool EE_CONST_PROP = true;
+          #define GPR_IS_CONST1(r) isConst
+          #define GPR_IS_DIRTY_CONST(r) false
+          #define GPR_SET_CONST(r) (isConst = true)
+          enum { X86TYPE_PCWRITEBACK, X86TYPE_GPR, MODE_WRITE=4, MODE_CALLEESAVED=8, MODE_READ=16 };
+          static struct { bool inuse; int type; } x86regs[1];
+          using xRegister32 = int;
+          static constexpr int eax=1, ecx=2, rax=3;
+          struct Ptr { u32* operator[](u32* p) const { return p; } } ptr;
+          static bool TrySwapDelaySlot(unsigned, unsigned, unsigned, bool) { return false; }
+          static int _allocX86reg(int type, int, int) { x86regs[0]={true,type}; return 0; }
+          static void _eeMoveGPRtoR(int, unsigned r) { target = g_cpuConstRegs[r].UL[0]; }
+          static void xMOV(int, int) {}
+          static void xMOV(int, u32* p) { assert(p == &cpuRegs.pcWriteback); target = *p; }
+          static bool _hasX86reg(int, unsigned, int) { return false; }
+          static void _deleteEEreg(unsigned, int) {}
+          static void xWriteImm64ToMem(u64*, int, u32) {}
+          static void vtlb_DynV2P() { target += 0x1000; }
+          static void recompileNextInstruction(bool delay, bool swapped) {
+              assert(delay && !swapped && x86regs[0].inuse);
+              if (isJalr) assert(g_cpuConstRegs[rd].UD[0] == pc + 4);
+              if (spill) { cpuRegs.pcWriteback = target; x86regs[0].inuse = false; }
+              g_cpuConstRegs[rs].UL[0] = 0x9000;
+              slotRan = true;
+          }
+          static bool CrowSetKnownBranchReg(u32 address) {
+              assert(slotRan && !x86regs[0].inuse);
+              if (address & 3) return false;
+              target = address;
+              linked = true;
+              return true;
+          }
+          static void SetBranchReg() { assert(slotRan && !x86regs[0].inuse); dynamic = true; }
+          '''
+          post = r'''
+          int main() {
+              for (auto jump : {recJR, recJALR}) {
+                  isJalr = jump == recJALR;
+                  for (unsigned test = 0; test < 8; ++test) {
+                      spill = test & 1;
+                      isConst = test < 6;
+                      EmuConfig.Gamefixes.GoemonTlbHack = test >= 4 && test < 6;
+                      slotRan = linked = dynamic = false;
+                      const u32 original = test >= 2 && test < 4 ? 0x4001 : 0x4000;
+                      g_cpuConstRegs[rs].UL[0] = original;
+                      jump();
+                      assert(slotRan && linked == (test < 2) && dynamic == (test >= 2));
+                      assert(target == original + (EmuConfig.Gamefixes.GoemonTlbHack ? 0x1000 : 0));
+                  }
+              }
+          }
+          '''
+          with TemporaryDirectory() as d:
+              test = Path(d) / 'delay.cpp'
+              exe = Path(d) / 'delay'
+              test.write_text('#include <initializer_list>\n' + pre + jumps + post)
+              subprocess.run(['c++', '-std=c++20', str(test), '-o', str(exe)], check=True)
+              subprocess.run([str(exe)], check=True)
+          print('PASS: 16 JR/JALR target-capture and fallback cases')
+          PYTHON
       - name: Test V6.12 native branch event and link lifecycle
         shell: bash
-        if: inputs.ee_jit == 'link' || inputs.ee_jit == 'link-logic'
+        if: inputs.ee_jit == 'link' || inputs.ee_jit == 'link-logic' || inputs.ee_jit == 'delay-link'
         run: |
           python - <<'PYTHON'
           from pathlib import Path
@@ -691,7 +832,7 @@ jobs:
           "$CXX" "${flags[@]}" /tmp/crow-emitter-regression.cpp /tmp/crow-x86emitter.o /tmp/crow-movs.o /tmp/crow-groups.o /tmp/crow-simd.o -Wl,--gc-sections -o /tmp/crow-emitter-regression
           /tmp/crow-emitter-regression
       - name: Execute V6.10 guest-address and guarded memory tests
-        if: inputs.ee_jit == 'memory' || inputs.ee_jit == 'memory-logic' || inputs.ee_jit == 'cache-logic' || inputs.ee_jit == 'link-logic'
+        if: inputs.ee_jit == 'memory' || inputs.ee_jit == 'memory-logic' || inputs.ee_jit == 'cache-logic' || inputs.ee_jit == 'link-logic' || inputs.ee_jit == 'delay-link'
         shell: bash
         run: |
           set -euo pipefail
@@ -3827,7 +3968,7 @@ jobs:
               p.write_bytes(d.replace(a,b))
 
           mode=os.environ.get('CROW_EE_JIT','repaired')
-          assert mode in ('stock','repaired','compact-imm','compact-logic','memory','memory-logic','cache','cache-logic','link','link-logic')
+          assert mode in ('stock','repaired','compact-imm','compact-logic','memory','memory-logic','cache','cache-logic','link','link-logic','delay-link')
           if mode!='stock':
               f='common/emitter/x86emitter.cpp'
               # A single reduced register is in Index, but REX.B (not REX.X) extends it.
@@ -3880,7 +4021,7 @@ jobs:
           		recMoveStoT64(info);
           		xADD(xRegister64(EEREC_T), _Imm_);
           	}''')
-          if mode in ('compact-logic','memory-logic','cache-logic','link-logic'):
+          if mode in ('compact-logic','memory-logic','cache-logic','link-logic','delay-link'):
               # No LEA changes, allocator changes, guest timing changes or BMI/AVX.
               f='pcsx2/x86/ix86-32/iR5900AritImm.cpp'
               change(f, '\t\trecMoveStoT64(info);\n\t\txOP(xRegister64(EEREC_T), _ImmU_);', '''		if (op == LogicalOp::AND)
@@ -3920,8 +4061,8 @@ jobs:
           from pathlib import Path
           import os
           mode=os.environ['CROW_EE_JIT']
-          assert mode in ('memory','memory-logic','compact-logic','repaired','compact-imm','stock','cache','cache-logic','link','link-logic')
-          if mode not in ('memory','memory-logic','cache-logic','link-logic'):
+          assert mode in ('memory','memory-logic','compact-logic','repaired','compact-imm','stock','cache','cache-logic','link','link-logic','delay-link')
+          if mode not in ('memory','memory-logic','cache-logic','link-logic','delay-link'):
               print('V6.10: original address calculation retained')
               raise SystemExit(0)
           p=Path('pcsx2/x86/ix86-32/iR5900LoadStore.cpp')
@@ -3990,7 +4131,7 @@ jobs:
           from pathlib import Path
           import os
           mode=os.environ['CROW_EE_JIT']
-          if mode not in ('cache-logic','cache','link-logic'):
+          if mode not in ('cache-logic','cache','link-logic','delay-link'):
               print('V6.11: original register eviction retained')
               raise SystemExit(0)
           def change(file,old,new):
@@ -4082,7 +4223,7 @@ jobs:
           from pathlib import Path
           import os
           mode=os.environ.get('CROW_EE_JIT','cache-logic')
-          if mode not in ('link','link-logic'):
+          if mode not in ('link','link-logic','delay-link'):
               print('V6.12: original register-jump dispatch retained')
               raise SystemExit(0)
           def change(file, old, new, count=1):
@@ -4098,7 +4239,7 @@ jobs:
           change(f,'static void iBranchTest(u32 newpc)\n','static void iBranchTest(u32 newpc, bool allow_waitloop)\n')
           change(f,'if (EmuConfig.Speedhacks.WaitLoop && s_nBlockFF && newpc == s_branchTo)','if (allow_waitloop && EmuConfig.Speedhacks.WaitLoop && s_nBlockFF && newpc == s_branchTo)')
           change(f,'// Branch to a runtime variable target', '''// V6.12: constant-propagated register jumps can use the existing static link.
-          // Only called after the original safe delay-slot swap. Do not introduce the
+          // Only called after the delay slot has been emitted. Do not introduce the
           // immediate-branch wait-loop shortcut or skip the normal event scheduler.
           bool CrowSetKnownBranchReg(u32 imm)
           {
@@ -4140,6 +4281,59 @@ jobs:
           	// Share the existing lookup, which reloads the possibly changed PC.
           	xJMP(DispatcherReg);''')
           print('V6.12: known JR/JALR targets hard-linked; shared cold dispatcher; event and invalidation paths retained')
+          PYTHON
+          git diff --check
+      - name: Apply V6.13 EE unswapped delay-slot linking
+        shell: bash
+        env:
+          CROW_EE_JIT: ${{ inputs.ee_jit }}
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          import os
+
+          if os.environ['CROW_EE_JIT'] != 'delay-link':
+              raise SystemExit(0)
+
+          path = Path('pcsx2/x86/ix86-32/iR5900Jump.cpp')
+          data = path.read_bytes()
+          nl = b'\r\n' if b'\r\n' in data else b'\n'
+          text = data.decode().replace('\r\n', '\n')
+
+          def change(old, new, count=1):
+              global text
+              assert text.count(old) == count, (old, text.count(old))
+              text = text.replace(old, new)
+
+          # Capture before the delay slot and before JALR writes its destination.
+          # Zero is also the rejected-target sentinel in CrowSetKnownBranchReg.
+          change('\tif (!swap)\n\t{\n\t\tconst int wbreg', '''\tconst u32 knownTarget = (!swap && !EmuConfig.Gamefixes.GoemonTlbHack && GPR_IS_CONST1(_Rs_))
+          \t\t? g_cpuConstRegs[_Rs_].UL[0] : 0;
+          \tif (!swap)
+          \t{
+          \t\tconst int wbreg''')
+          change('\tint wbreg = -1;', '''\tconst u32 knownTarget = (!swap && !EmuConfig.Gamefixes.GoemonTlbHack && GPR_IS_CONST1(_Rs_))
+          \t\t? g_cpuConstRegs[_Rs_].UL[0] : 0;
+          \tint wbreg = -1;''')
+          # Preserve the writeback register while emitting the delay slot. Release it
+          # before the branch helper flushes the allocator, as SetBranchReg would.
+          change('''\t\t// the next instruction may have flushed the register.. so reload it if so.
+          \t\tif (x86regs[wbreg].inuse && x86regs[wbreg].type == X86TYPE_PCWRITEBACK)
+          \t\t{
+          \t\t\txMOV(eax, xRegister32(wbreg));
+          \t\t\tx86regs[wbreg].inuse = 0;
+          \t\t}''', '''\t\tconst bool writebackLive = x86regs[wbreg].inuse && x86regs[wbreg].type == X86TYPE_PCWRITEBACK;
+          \t\tif (writebackLive)
+          \t\t\tx86regs[wbreg].inuse = 0;
+          \t\tif (knownTarget && CrowSetKnownBranchReg(knownTarget))
+          \t\t\treturn;
+
+          \t\tif (writebackLive)
+          \t\t{
+          \t\t\txMOV(eax, xRegister32(wbreg));
+          \t\t}''', 2)
+          path.write_bytes(text.encode().replace(b'\n', nl))
+          print('V6.13: enabled known-target linking after unswapped JR/JALR delay slots')
           PYTHON
           git diff --check
       - name: Configure Jaguar hybrid compiler
@@ -4251,7 +4445,7 @@ jobs:
               if (-not $env:CROW_LLVM_DIR) { throw 'Missing verified LLVM installation path.' }
               $toolArgs = @('/p:DefaultPlatformToolset=v143','/p:WholeProgramOptimization=false',"/p:LLVMInstallDir=$($env:CROW_LLVM_DIR.TrimEnd('\'))/")
           } elseif ($env:CROW_COMPILER -ne 'msvc') { throw 'Unknown compiler mode.' }
-          Write-Host "CrowPS2 V6.12: $env:CROW_COMPILER / Release / x64"
+          Write-Host "CrowPS2 V6.13: $env:CROW_COMPILER / Release / x64"
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' (@('PCSX2_qt.sln','/m','/v:m','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true',"/flp:logfile=$diag\restore-errors.txt;errorsonly") + $toolArgs)
           # Inspect evaluated toolsets before committing to a full compilation.
@@ -4291,13 +4485,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.12-build-diagnostics-${{ github.run_id }}
+          name: CrowPS2-V6.13-build-diagnostics-${{ github.run_id }}
           path: CrowBuildDiagnostics/
           if-no-files-found: ignore
       - name: Upload matching executable and debugging symbols
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.12-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
+          name: CrowPS2-V6.13-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
           path: |
             build/lib-*/pcsx2-uwp*.exe
             build/lib-*/pcsx2-uwp*.pdb
@@ -4307,7 +4501,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.12-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
+          name: CrowPS2-V6.13-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
