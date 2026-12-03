@@ -5,19 +5,18 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 120
     steps:
       - name: Checkout exact Game Vault source revision
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: skitzellez/XBSX2-GameVault
           ref: 3720b70c98886e2732325d29e017652f056bac52
           persist-credentials: false
       - name: Set up Visual Studio MSBuild
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@v3
         with:
-          vs-version: '[17.0,18.0)'
           msbuild-architecture: x64
       - name: Set up NuGet
         uses: NuGet/setup-nuget@v2
@@ -87,7 +86,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: deps
-          key: uwp-sse4-windows-2025-${{ hashFiles('.github/workflows/scripts/uwp/build-dependencies-uwp.bat', '.github/workflows/scripts/common/*.patch') }}
+          key: uwp-sse4-windows-2022-${{ hashFiles('.github/workflows/scripts/uwp/build-dependencies-uwp.bat', '.github/workflows/scripts/common/*.patch') }}
       - name: Build and sign SSE4 package
         shell: powershell
         run: |
