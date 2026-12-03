@@ -1,4 +1,4 @@
-name: Build CrowPS2 V6.5 GS CPU (Xbox One SSE4)
+name: Build CrowPS2 V6.6 EE CPU (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -58,6 +58,11 @@ on:
         type: choice
         options: [packed, stock]
         default: packed
+      ee_cpu:
+        description: "EE scheduling, SIF FIFO and scalar IPU bit reader optimizations; stock is the control"
+        type: choice
+        options: [optimized, stock]
+        default: optimized
 permissions:
   contents: read
 jobs:
@@ -89,8 +94,8 @@ jobs:
            	<Identity
           -	  Name="GamerDad.XBSX2ForGameVault"
           -	  Publisher="CN=GamerDad"
-          +	  Name="LocalTest.CrowPS2V65"
-          +	  Publisher="CN=CrowPS2-V65-LocalTest"
+          +	  Name="LocalTest.CrowPS2V66"
+          +	  Publisher="CN=CrowPS2-V66-LocalTest"
            	  Version="2.0.9.23" />
            
            	<Properties>
@@ -1512,7 +1517,7 @@ jobs:
               change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
           # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
           change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.5.0"')
+          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.6.0"')
           import base64, io
           from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
           
@@ -2779,6 +2784,67 @@ jobs:
           print('CrowPS2 V6.5 GS CPU mode:',mode)
           PYTHON
           git diff --check
+      - name: Apply V6.6 EE CPU optimization (stock JIT retained)
+        shell: bash
+        env:
+          CROW_EE_CPU: ${{ inputs.ee_cpu }}
+          IPU_CPU: ${{ inputs.ipu_cpu }}
+          EE_PROFILE: ${{ inputs.ee_profile }}
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          import os,re
+          
+          def change(file, old, new):
+              p=Path(file); d=p.read_bytes(); nl=b'\r\n' if b'\r\n' in d else b'\n'
+              a=old.encode().replace(b'\n',nl); b=new.encode().replace(b'\n',nl)
+              assert d.count(a)==1,(file,old[:100],d.count(a))
+              p.write_bytes(d.replace(a,b))
+          
+          mode=os.environ.get('CROW_EE_CPU','optimized')
+          assert mode in ('optimized','stock')
+          if mode=='optimized':
+              # Preserve the original float conversion/truncation and PS1 clock fallback.
+              # PS2's normal clock ratio is exactly 8, so avoid a runtime FP division.
+              for f in ('pcsx2/R5900.cpp','pcsx2/R3000A.cpp'):
+                  change(f,'const float mutiplier = static_cast<float>(PS2CLK) / static_cast<float>(PSXCLK);',
+                      'const u32 iop_clock = PSXCLK;\n\tconst float mutiplier = (iop_clock == 36864000u) ? 8.0f : (static_cast<float>(PS2CLK) / static_cast<float>(iop_clock));')
+              f='pcsx2/R5900.cpp'
+              change(f,'const int nextIopEventDeta = ((psxRegs.iopNextEventCycle - psxRegs.cycle) * mutiplier);',
+                  'const float next_iop_event = (psxRegs.iopNextEventCycle - psxRegs.cycle) * mutiplier;\n\tconst int nextIopEventDeta = static_cast<int>(next_iop_event);')
+              change(f,'cpuSetNextEventDelta(((psxRegs.iopNextEventCycle - psxRegs.cycle) * mutiplier) - EEsCycle);',
+                  'cpuSetNextEventDelta(next_iop_event - EEsCycle);')
+              # The original calls memcpy twice even for nonwrapping FIFO operations.
+              # A four-word contiguous copy is common for DMA tags. Leave junk semantics alone.
+              f='pcsx2/Sif.h'
+              change(f, '\t\t\tmemcpy(&data[writePos], from, wP0 << 2);\n\t\t\tmemcpy(&data[0], &from[wP0], wP1 << 2);',
+                  '\t\t\tif (wP0 == 4)\n\t\t\t\tmemcpy(&data[writePos], from, 16);\n\t\t\telse\n\t\t\t\tmemcpy(&data[writePos], from, wP0 << 2);\n\t\t\tif (wP1 != 0)\n\t\t\t\tmemcpy(&data[0], &from[wP0], wP1 << 2);')
+              change(f, '\t\t\tmemcpy(to, &data[readPos], wP0 << 2);\n\t\t\tmemcpy(&to[wP0], &data[0], wP1 << 2);',
+                  '\t\t\tif (wP0 == 4)\n\t\t\t\tmemcpy(to, &data[readPos], 16);\n\t\t\telse\n\t\t\t\tmemcpy(to, &data[readPos], wP0 << 2);\n\t\t\tif (wP1 != 0)\n\t\t\t\tmemcpy(&to[wP0], &data[0], wP1 << 2);')
+              # Isolate the bit reader optimization from the unvalidated SIMD IDCT.
+              # With V5 simd selected, these identical replacements already exist.
+              if os.environ.get('IPU_CPU','scalar') == 'scalar':
+                  for f,widths in (('pcsx2/IPU/IPU_MultiISA.cpp',(64,32)),('pcsx2/IPU/IPU.cpp',(32,))):
+                      for width in widths:
+                          d=Path(f).read_text()
+                          pat=rf'\t\tu{width} mask = \(0xff >> shift\);\n\t\tmask = mask [^\n]+;\n\n\t\t\*\(u{width}\*\)address = [^\n]+;'
+                          match=re.search(pat,d); assert match,(f,width)
+                          endian='BigEndian64' if width==64 else 'BigEndian'
+                          new=(f'\t\tu{width} word;\n\t\tstd::memcpy(&word, readpos, sizeof(word));\n'
+                               f'\t\tword = {endian}(({endian}(word) << shift) | (static_cast<u{width}>(readpos[{width//8}]) >> (8 - shift)));\n'
+                               '\t\tstd::memcpy(address, &word, sizeof(word));')
+                          change(f,match.group(),new)
+          # Fine-grained diagnostics, only in existing opt-in sampled build. Inclusive wall time, not exclusive CPU time.
+          if os.environ.get('EE_PROFILE','off') == 'sample':
+              change('pcsx2/CrowEEProfile.h','enum Unit { Event, IOP, IPU, Compile, GIF, VIF0, VIF1, Count };','enum Unit { Event, IOP, IPU, Compile, GIF, VIF0, VIF1, IRQ, VU0, VU1, Count };')
+              f='pcsx2/R5900.cpp'
+              change(f,'static __fi bool _cpuTestInterrupts()\n{','static __fi bool _cpuTestInterrupts()\n{\n\tstatic thread_local unsigned crow_irq_seq = 9;\n\tCrowEEProfile::Scope crow_irq(CrowEEProfile::IRQ, crow_irq_seq);')
+              for i in (0,1):
+                  change(f,f'\tCpuVU{i}->ExecuteBlock();',f'\t{{\n\t\tstatic thread_local unsigned crow_vu{i}_seq = {23+i*16};\n\t\tCrowEEProfile::Scope crow_vu{i}(CrowEEProfile::VU{i}, crow_vu{i}_seq);\n\t\tCpuVU{i}->ExecuteBlock();\n\t}}')
+              change('pcsx2-uwp/src/UWPHost.cpp','"VIF1 transfer"};','"VIF1 transfer", "EE DMA interrupt scan (inclusive)", "VU0 on EE thread", "VU1 sync on EE thread"};')
+          print('CrowPS2 V6.6 EE mode:',mode)
+          PYTHON
+          git diff --check
       - name: Configure Jaguar hybrid compiler (stock JIT retained)
         if: inputs.compiler != 'msvc'
         shell: bash
@@ -2888,7 +2954,7 @@ jobs:
               if (-not $env:CROW_LLVM_DIR) { throw 'Missing verified LLVM installation path.' }
               $toolArgs = @('/p:DefaultPlatformToolset=v143','/p:WholeProgramOptimization=false',"/p:LLVMInstallDir=$($env:CROW_LLVM_DIR.TrimEnd('\'))/")
           } elseif ($env:CROW_COMPILER -ne 'msvc') { throw 'Unknown compiler mode.' }
-          Write-Host "CrowPS2 V6.5: $env:CROW_COMPILER / Release / x64"
+          Write-Host "CrowPS2 V6.6: $env:CROW_COMPILER / Release / x64"
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' (@('PCSX2_qt.sln','/m','/v:m','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true',"/flp:logfile=$diag\restore-errors.txt;errorsonly") + $toolArgs)
           # Inspect evaluated toolsets before committing to a full compilation.
@@ -2903,14 +2969,14 @@ jobs:
               }
           }
           # Generate a new local signing certificate; never use the upstream developer's key.
-          $subject = 'CN=CrowPS2-V65-LocalTest'
+          $subject = 'CN=CrowPS2-V66-LocalTest'
           $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } | Sort-Object NotAfter -Descending | Select-Object -First 1
           if (-not $cert) {
               $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
           }
           $out = Join-Path $env:GITHUB_WORKSPACE 'SSE4-AppPackages'
           New-Item -ItemType Directory -Force $out | Out-Null
-          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V65-LocalTest.cer') | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V66-LocalTest.cer') | Out-Null
           $pw = [Guid]::NewGuid().ToString('N')
           $secure = ConvertTo-SecureString $pw -AsPlainText -Force
           $pfx = Join-Path $env:TEMP ('XBSX2-SSE4-' + [Guid]::NewGuid().ToString('N') + '.pfx')
@@ -2928,13 +2994,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.5-build-diagnostics-${{ github.run_id }}
+          name: CrowPS2-V6.6-build-diagnostics-${{ github.run_id }}
           path: CrowBuildDiagnostics/
           if-no-files-found: ignore
       - name: Upload matching executable and debugging symbols
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.5-debug-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
+          name: CrowPS2-V6.6-debug-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
           path: |
             build/lib-*/pcsx2-uwp*.exe
             build/lib-*/pcsx2-uwp*.pdb
@@ -2944,7 +3010,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.5-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
+          name: CrowPS2-V6.6-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
