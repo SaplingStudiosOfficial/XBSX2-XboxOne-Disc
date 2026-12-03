@@ -1,4 +1,4 @@
-name: Build CrowPS2 V6.8 Adaptive EE Cycle Skipping (Xbox One SSE4)
+name: Build CrowPS2 V6.9 EE Logical JIT (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -64,10 +64,10 @@ on:
         options: [optimized, stock]
         default: optimized
       ee_jit:
-        description: 'repaired = address encoding fixes only; compact-imm = experimental EE immediate arithmetic; stock = unchanged emitter'
+        description: 'compact-logic = new EE masks and shifts; repaired = emitter fixes only; compact-imm = previous immediate arithmetic experiment; stock = unchanged emitter'
         type: choice
-        options: [repaired, compact-imm, stock]
-        default: repaired
+        options: [compact-logic, repaired, compact-imm, stock]
+        default: compact-logic
 permissions:
   contents: read
 jobs:
@@ -97,7 +97,7 @@ jobs:
               p.write_bytes(d.replace(a,b))
 
           mode=os.environ.get('CROW_EE_JIT','repaired')
-          assert mode in ('stock','repaired','compact-imm')
+          assert mode in ('stock','repaired','compact-imm','compact-logic')
           if mode!='stock':
               f='common/emitter/x86emitter.cpp'
               # A single reduced register is in Index, but REX.B (not REX.X) extends it.
@@ -150,7 +150,35 @@ jobs:
           		recMoveStoT64(info);
           		xADD(xRegister64(EEREC_T), _Imm_);
           	}''')
-          print('CrowPS2 V6.7 emitter mode:',mode)
+          if mode=='compact-logic':
+              # No LEA changes, allocator changes, guest timing changes or BMI/AVX.
+              f='pcsx2/x86/ix86-32/iR5900AritImm.cpp'
+              change(f, '\t\trecMoveStoT64(info);\n\t\txOP(xRegister64(EEREC_T), _ImmU_);', '''		if (op == LogicalOp::AND)
+          		{
+          			// A zero-extended 16-bit immediate guarantees the high 32 bits are zero.
+          			if (_ImmU_ == 0xffff && (info & PROCESS_EE_S))
+          				xMOVZX(xRegister32(EEREC_T), xRegister16(EEREC_S));
+          			else
+          			{
+          				recMoveStoT64(info);
+          				xAND(xRegister32(EEREC_T), _ImmU_);
+          			}
+          		}
+          		else
+          		{
+          			recMoveStoT64(info);
+          			xOP(xRegister64(EEREC_T), _ImmU_);
+          		}''')
+              f='pcsx2/x86/ix86-32/iR5900Shift.cpp'
+              for shift in ('SHL','SHR','SAR'):
+                  old='\trecMoveTtoD(info);\n\tif (sa != 0)\n\t\tx'+shift+'(xRegister32(EEREC_D), sa);\n\txMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));'
+                  new='\tif (sa == 0)\n\t{\n\t\tif (info & PROCESS_EE_T)\n\t\t\txMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_T));\n\t\telse\n\t\t\txMOVSX(xRegister64(EEREC_D), ptr32[&cpuRegs.GPR.r[_Rt_].UL[0]]);\n\t\treturn;\n\t}\n\trecMoveTtoD(info);\n\tx'+shift+'(xRegister32(EEREC_D), sa);'
+                  if shift!='SHR':
+                      new+='\n\txMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));'
+                  else:
+                      new+='\n\t// Nonzero logical right shift clears bit 31; the 32-bit write already zero extends.'
+                  change(f,old,new)
+          print('CrowPS2 V6.9 emitter mode:',mode)
           PYTHON
           git diff --check
       - name: Execute generated SSE4-baseline x64 machine code
@@ -217,6 +245,38 @@ jobs:
                       }
                   }
               }
+              // V6.9: execute each new logical sequence, including source/destination aliasing.
+              unsigned logical_cases=0;
+              using MemFn=uint64_t(*)(const uint64_t*);
+              for(int src=0;src<16;++src) for(int dst=0;dst<16;++dst) {
+                  if(src==4||dst==4) continue;
+                  for(int op=0;op<5;++op) for(int arg=0;arg<(op==2?31:op==0?5:1);++arg) {
+                      if(mprotect(mem,4096,PROT_READ|PROT_WRITE)) return 6;
+                      xSetPtr(mem);
+                      for(unsigned char b: {0x53,0x55,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57}) xWrite8(b);
+                      const uint32_t masks[]={1,0x7f,0x8000,0xfffe,0xffff};
+                      if(op==4) xMOVSX(xRegister64(dst),ptr32[rdi]);
+                      else {
+                          xMOV(xRegister64(src),rdi);
+                          if(op==0) {xMOV(xRegister64(dst),xRegister64(src)); xAND(xRegister32(dst),masks[arg]);}
+                          if(op==1) xMOVZX(xRegister32(dst),xRegister16(src));
+                          if(op==2) {xMOV(xRegister32(dst),xRegister32(src)); xSHR(xRegister32(dst),arg+1);}
+                          if(op==3) xMOVSX(xRegister64(dst),xRegister32(src));
+                      }
+                      xMOV(rax,xRegister64(dst));
+                      for(unsigned char b: {0x41,0x5f,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5d,0x5b,0xc3}) xWrite8(b);
+                      if(mprotect(mem,4096,PROT_READ|PROT_EXEC)) return 7;
+                      for(int j=0;j<25;++j) {
+                          seed^=seed<<13; seed^=seed>>7; seed^=seed<<17;
+                          uint64_t val=j<static_cast<int>(edges.size())?edges[j]:seed;
+                          uint64_t expected=op==0?(val&masks[arg]):op==1?(val&0xffff):op==2?(static_cast<uint32_t>(val)>>(arg+1)):static_cast<uint64_t>(static_cast<int64_t>(std::bit_cast<int32_t>(static_cast<uint32_t>(val))));
+                          uint64_t actual=op==4?reinterpret_cast<MemFn>(mem)(&val):reinterpret_cast<Fn>(mem)(val);
+                          if(actual!=expected) {std::fprintf(stderr,"V6.9 mismatch src=%d dst=%d op=%d arg=%d\n",src,dst,op,arg); return 8;}
+                          ++logical_cases;
+                      }
+                  }
+              }
+              std::printf("PASS: %u logical and shift native executions\n",logical_cases);
               munmap(mem,4096);
               std::printf("PASS: %u exact-byte checks and %u native arithmetic executions\n",byte_cases,exec_cases);
           }
@@ -225,10 +285,10 @@ jobs:
           if ! command -v "$CXX" >/dev/null; then CXX=g++; fi
           "$CXX" --version
           flags=(-std=c++20 -O2 -msse4.1 -mno-avx -ffunction-sections -fdata-sections -I.)
-          for f in x86emitter movs groups; do
+          for f in x86emitter movs groups simd; do
             "$CXX" "${flags[@]}" -c "common/emitter/$f.cpp" -o "/tmp/crow-$f.o"
           done
-          "$CXX" "${flags[@]}" /tmp/crow-emitter-regression.cpp /tmp/crow-x86emitter.o /tmp/crow-movs.o /tmp/crow-groups.o -Wl,--gc-sections -o /tmp/crow-emitter-regression
+          "$CXX" "${flags[@]}" /tmp/crow-emitter-regression.cpp /tmp/crow-x86emitter.o /tmp/crow-movs.o /tmp/crow-groups.o /tmp/crow-simd.o -Wl,--gc-sections -o /tmp/crow-emitter-regression
           /tmp/crow-emitter-regression
       - name: Stock emitter control notice
         if: inputs.ee_jit == 'stock'
@@ -262,8 +322,8 @@ jobs:
            	<Identity
           -	  Name="GamerDad.XBSX2ForGameVault"
           -	  Publisher="CN=GamerDad"
-          +	  Name="LocalTest.CrowPS2V68"
-          +	  Publisher="CN=CrowPS2-V68-LocalTest"
+          +	  Name="LocalTest.CrowPS2V69"
+          +	  Publisher="CN=CrowPS2-V69-LocalTest"
            	  Version="2.0.9.23" />
            
            	<Properties>
@@ -1685,7 +1745,7 @@ jobs:
               change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
           # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
           change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.8.0"')
+          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.9.0"')
           import base64, io
           from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
           
@@ -3282,7 +3342,7 @@ jobs:
               p.write_bytes(d.replace(a,b))
 
           mode=os.environ.get('CROW_EE_JIT','repaired')
-          assert mode in ('stock','repaired','compact-imm')
+          assert mode in ('stock','repaired','compact-imm','compact-logic')
           if mode!='stock':
               f='common/emitter/x86emitter.cpp'
               # A single reduced register is in Index, but REX.B (not REX.X) extends it.
@@ -3335,7 +3395,35 @@ jobs:
           		recMoveStoT64(info);
           		xADD(xRegister64(EEREC_T), _Imm_);
           	}''')
-          print('CrowPS2 V6.7 emitter mode:',mode)
+          if mode=='compact-logic':
+              # No LEA changes, allocator changes, guest timing changes or BMI/AVX.
+              f='pcsx2/x86/ix86-32/iR5900AritImm.cpp'
+              change(f, '\t\trecMoveStoT64(info);\n\t\txOP(xRegister64(EEREC_T), _ImmU_);', '''		if (op == LogicalOp::AND)
+          		{
+          			// A zero-extended 16-bit immediate guarantees the high 32 bits are zero.
+          			if (_ImmU_ == 0xffff && (info & PROCESS_EE_S))
+          				xMOVZX(xRegister32(EEREC_T), xRegister16(EEREC_S));
+          			else
+          			{
+          				recMoveStoT64(info);
+          				xAND(xRegister32(EEREC_T), _ImmU_);
+          			}
+          		}
+          		else
+          		{
+          			recMoveStoT64(info);
+          			xOP(xRegister64(EEREC_T), _ImmU_);
+          		}''')
+              f='pcsx2/x86/ix86-32/iR5900Shift.cpp'
+              for shift in ('SHL','SHR','SAR'):
+                  old='\trecMoveTtoD(info);\n\tif (sa != 0)\n\t\tx'+shift+'(xRegister32(EEREC_D), sa);\n\txMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));'
+                  new='\tif (sa == 0)\n\t{\n\t\tif (info & PROCESS_EE_T)\n\t\t\txMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_T));\n\t\telse\n\t\t\txMOVSX(xRegister64(EEREC_D), ptr32[&cpuRegs.GPR.r[_Rt_].UL[0]]);\n\t\treturn;\n\t}\n\trecMoveTtoD(info);\n\tx'+shift+'(xRegister32(EEREC_D), sa);'
+                  if shift!='SHR':
+                      new+='\n\txMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));'
+                  else:
+                      new+='\n\t// Nonzero logical right shift clears bit 31; the 32-bit write already zero extends.'
+                  change(f,old,new)
+          print('CrowPS2 V6.9 emitter mode:',mode)
           PYTHON
           git diff --check
       - name: Configure Jaguar hybrid compiler
@@ -3447,7 +3535,7 @@ jobs:
               if (-not $env:CROW_LLVM_DIR) { throw 'Missing verified LLVM installation path.' }
               $toolArgs = @('/p:DefaultPlatformToolset=v143','/p:WholeProgramOptimization=false',"/p:LLVMInstallDir=$($env:CROW_LLVM_DIR.TrimEnd('\'))/")
           } elseif ($env:CROW_COMPILER -ne 'msvc') { throw 'Unknown compiler mode.' }
-          Write-Host "CrowPS2 V6.8: $env:CROW_COMPILER / Release / x64"
+          Write-Host "CrowPS2 V6.9: $env:CROW_COMPILER / Release / x64"
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' (@('PCSX2_qt.sln','/m','/v:m','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true',"/flp:logfile=$diag\restore-errors.txt;errorsonly") + $toolArgs)
           # Inspect evaluated toolsets before committing to a full compilation.
@@ -3462,14 +3550,14 @@ jobs:
               }
           }
           # Generate a new local signing certificate; never use the upstream developer's key.
-          $subject = 'CN=CrowPS2-V68-LocalTest'
+          $subject = 'CN=CrowPS2-V69-LocalTest'
           $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } | Sort-Object NotAfter -Descending | Select-Object -First 1
           if (-not $cert) {
               $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
           }
           $out = Join-Path $env:GITHUB_WORKSPACE 'SSE4-AppPackages'
           New-Item -ItemType Directory -Force $out | Out-Null
-          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V68-LocalTest.cer') | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V69-LocalTest.cer') | Out-Null
           $pw = [Guid]::NewGuid().ToString('N')
           $secure = ConvertTo-SecureString $pw -AsPlainText -Force
           $pfx = Join-Path $env:TEMP ('XBSX2-SSE4-' + [Guid]::NewGuid().ToString('N') + '.pfx')
@@ -3487,13 +3575,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.8-build-diagnostics-${{ github.run_id }}
+          name: CrowPS2-V6.9-build-diagnostics-${{ github.run_id }}
           path: CrowBuildDiagnostics/
           if-no-files-found: ignore
       - name: Upload matching executable and debugging symbols
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.8-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
+          name: CrowPS2-V6.9-debug-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
           path: |
             build/lib-*/pcsx2-uwp*.exe
             build/lib-*/pcsx2-uwp*.pdb
@@ -3503,7 +3591,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.8-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
+          name: CrowPS2-V6.9-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
