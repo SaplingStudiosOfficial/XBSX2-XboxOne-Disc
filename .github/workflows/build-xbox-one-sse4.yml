@@ -1,4 +1,4 @@
-name: Build CrowPS2 V6.1 Recovery (Xbox One SSE4)
+name: Build CrowPS2 V6.2 Disc Recovery (Xbox One SSE4)
 on:
   workflow_dispatch:
     inputs:
@@ -23,11 +23,6 @@ on:
           - "off"
           - "on"
         default: "off"
-      disc_prefetch:
-        description: 'Adaptive DVD read-ahead or V2 fixed read-ahead'
-        type: choice
-        options: [adaptive, fixed]
-        default: adaptive
       dx12_upload:
         description: 'DX12 constant buffer placement; auto recommended, direct experimental'
         type: choice
@@ -79,8 +74,8 @@ jobs:
            	<Identity
           -	  Name="GamerDad.XBSX2ForGameVault"
           -	  Publisher="CN=GamerDad"
-          +	  Name="LocalTest.CrowPS2V61"
-          +	  Publisher="CN=CrowPS2-V61-LocalTest"
+          +	  Name="LocalTest.CrowPS2V62"
+          +	  Publisher="CN=CrowPS2-V62-LocalTest"
            	  Version="2.0.9.23" />
            
            	<Properties>
@@ -1502,7 +1497,7 @@ jobs:
               change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
           # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
           change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.1.0"')
+          change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.6.2.0"')
           import base64, io
           from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
           
@@ -1635,7 +1630,7 @@ jobs:
       - name: Apply CrowPS2 V3.1 engine and performance experiments
         shell: bash
         env:
-          DISC_PREFETCH: ${{ inputs.disc_prefetch }}
+          DISC_PREFETCH: fixed
           DX12_UPLOAD: ${{ inputs.dx12_upload }}
         run: |
           python - <<'PYTHON'
@@ -2703,6 +2698,27 @@ jobs:
           print('V6.1 recovery: stock JIT; CPU graphics pipeline: '+pipe)
           PYTHON
           git diff --check
+      - name: Restore original Game Vault optical reader and add boot diagnostics
+        shell: bash
+        run: |
+          git restore --source=HEAD --worktree -- pcsx2/CDVD/CDVDdiscThread.cpp pcsx2/CDVD/CDVDdiscReader.cpp
+          git diff --exit-code -- pcsx2/CDVD/CDVDdiscThread.cpp
+          python - <<'PYTHON'
+          from pathlib import Path
+          def change(file, old, new):
+              p=Path(file); data=p.read_bytes(); nl=b'\r\n' if b'\r\n' in data else b'\n'
+              a=old.encode().replace(b'\n',nl); b=new.encode().replace(b'\n',nl)
+              assert data.count(a)==1,(file,old,data.count(a))
+              p.write_bytes(data.replace(a,b))
+          reader='pcsx2/CDVD/CDVDdiscReader.cpp'
+          change(reader, '\t//setup threading manager\n\tcdvdStartThread();', '\tConsole.WriteLn("CrowPS2 disc recovery: open succeeded, sectors=%u, media=%d", src->GetSectorCount(), src->GetMediaType());\n\t//setup threading manager\n\tcdvdStartThread();')
+          change(reader, '\tcdvdRefreshData();\n\treturn true;', '\tcdvdRefreshData();\n\tConsole.WriteLn("CrowPS2 disc recovery: refreshed disc type=%d, tray=%d", curDiskType, curTrayStatus);\n\treturn true;')
+          host='pcsx2-uwp/src/UWPHost.cpp'
+          change(host, '\t\ttry { result = s_auto_disc_probe.get(); } catch (...) {}', '\t\ttry { result = s_auto_disc_probe.get(); } catch (...) {}\n\t\tstatic XboxDiscProbeResult last_logged = static_cast<XboxDiscProbeResult>(-1);\n\t\tif (result != last_logged)\n\t\t{\n\t\t\tConsole.WriteLn("CrowPS2 disc probe: %d (0=unknown, 1=no media, 2=ready, 3=other, 4=PS2)", static_cast<int>(result));\n\t\t\tlast_logged = result;\n\t\t}')
+          change(host, '\t\tif (!XboxAutoDiscEligible() || !FullscreenUI::ConsumeCrowDiscRetry()) return;', '\t\tif (!XboxAutoDiscEligible() || !FullscreenUI::ConsumeCrowDiscRetry()) return;\n\t\tConsole.WriteLn("CrowPS2 disc recovery: manual Start Disc requested");')
+          PYTHON
+          git diff --check
+          git diff -- pcsx2/CDVD/CDVDdiscReader.cpp
       - name: Cache UWP dependencies
         uses: actions/cache@v4
         with:
@@ -2729,14 +2745,14 @@ jobs:
           Run-Native 'nuget.exe' @('restore','PCSX2_qt.sln')
           Run-Native 'msbuild.exe' @('PCSX2_qt.sln','/m','/v:m','/p:PlatformToolset=v143','/p:Configuration=Release','/p:Platform=x64','/t:restore','/p:RestorePackagesConfig=true')
           # Generate a new local signing certificate; never use the upstream developer's key.
-          $subject = 'CN=CrowPS2-V61-LocalTest'
+          $subject = 'CN=CrowPS2-V62-LocalTest'
           $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } | Sort-Object NotAfter -Descending | Select-Object -First 1
           if (-not $cert) {
               $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
           }
           $out = Join-Path $env:GITHUB_WORKSPACE 'SSE4-AppPackages'
           New-Item -ItemType Directory -Force $out | Out-Null
-          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V61-LocalTest.cer') | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'CrowPS2-V62-LocalTest.cer') | Out-Null
           $pw = [Guid]::NewGuid().ToString('N')
           $secure = ConvertTo-SecureString $pw -AsPlainText -Force
           $pfx = Join-Path $env:TEMP ('XBSX2-SSE4-' + [Guid]::NewGuid().ToString('N') + '.pfx')
@@ -2752,7 +2768,7 @@ jobs:
       - name: Upload matching executable and debugging symbols
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.1-debug-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
+          name: CrowPS2-V6.2-debug-${{ inputs.ipu_cpu }}-${{ inputs.cpu_pipeline }}-${{ github.run_id }}
           path: |
             build/lib-*/pcsx2-uwp*.exe
             build/lib-*/pcsx2-uwp*.pdb
@@ -2760,7 +2776,7 @@ jobs:
       - name: Upload installable packages only
         uses: actions/upload-artifact@v4
         with:
-          name: CrowPS2-V6.1-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
+          name: CrowPS2-V6.2-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-original-disc-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-stockjit-${{ inputs.cpu_pipeline }}
           path: |
             SSE4-AppPackages/**/*.appx
             SSE4-AppPackages/**/*.appxbundle
