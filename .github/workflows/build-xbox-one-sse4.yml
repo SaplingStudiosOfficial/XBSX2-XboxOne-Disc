@@ -4923,7 +4923,7 @@ jobs:
         			{
         				const float start = angle + static_cast<float>(i) * 2.0943951f;
         				dl->PathArcTo(center, radius * 0.90f, start, start + 0.70f, 16);
-        				dl->PathStroke(IM_COL32(92, 190, 246, 255), 0, LayoutScale(2.5f));
+        				dl->PathStroke(IM_COL32(92, 190, 246, 255), LayoutScale(2.5f));
         			}
         		}
         		const char* text = inserting ? "Reading PS2 Disc" : "Insert PS2 Game";''')
