@@ -1,4 +1,4 @@
-name: Build CrowPS2 1.0.11.0 VU Code Generation
+name: Build CrowPS2 1.0.12.0 EE Cycle Cost
 on:
   workflow_dispatch:
     inputs:
@@ -58,16 +58,21 @@ on:
         type: choice
         options: ["on", "off"]
         default: "on"
+      vu_status:
+        description: 'Compact VU0 status flag conversions, or use the previous path as the control'
+        type: choice
+        options: [lookup, stock]
+        default: lookup
       ee_hotspots:
         description: 'Sample EE resume addresses and compiled block sizes in the gameplay log'
         type: choice
         options: ["on", "off"]
-        default: "on"
+        default: "off"
       ee_profile:
         description: 'Sample EE subsystem timings in log (diagnostic only; off for benchmarks)'
         type: choice
         options: ["off", sample]
-        default: sample
+        default: "off"
       cpu_pipeline:
         description: 'CPU graphics pipeline: GIF batching and VIF cache (stock for comparison)'
         type: choice
@@ -2539,7 +2544,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.11.0"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.12.0"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -5152,6 +5157,7 @@ jobs:
         ])
         PYTHON
     - name: Measure graphics presentation and optical disc waits
+      if: inputs.ee_profile == 'sample'
       shell: bash
       run: |
         python - <<'PYTHON'
@@ -5853,6 +5859,135 @@ jobs:
         edit("pcsx2/x86/microVU_IR.h", allocator)
         edit("pcsx2/x86/microVU_Upper.inl", upper)
         PYTHON
+    - name: Shorten VU0 status conversions and report EE thread cycle cost
+      shell: bash
+      env:
+        CROW_VU_STATUS: ${{ inputs.vu_status }}
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+        import os
+
+
+        def edit(filename, replacements):
+            path = Path(filename)
+            raw = path.read_bytes()
+            endline = b"\r\n" if b"\r\n" in raw else b"\n"
+            source = raw.decode().replace("\r\n", "\n")
+            for before, after in replacements:
+                assert source.count(before) == 1, (filename, before[:100], source.count(before))
+                source = source.replace(before, after)
+            path.write_bytes(source.encode().replace(b"\n", endline))
+
+
+        if os.environ["CROW_VU_STATUS"] == "lookup":
+            edit("pcsx2/x86/microVU_Alloc.inl", [
+                ("// Denormalizes Status Flag; destroys tmp1/tmp2", """// The macro path has ECX available as a scratch register.
+        alignas(64) static constexpr auto macroCurrentStatus = [] {
+        	std::array<u8, 256> values{};
+        	for (u32 bits = 0; bits < values.size(); ++bits)
+        		values[bits] = ((bits & 0x0f) != 0) | (((bits & 0xf0) != 0) << 1);
+        	return values;
+        }();
+
+        alignas(64) static constexpr auto macroStickyStatus = [] {
+        	auto values = macroCurrentStatus;
+        	for (u8& value : values)
+        		value <<= 6;
+        	return values;
+        }();
+
+        static void mVUNormalizeMacroStatus()
+        {
+        	const sptr stickyOffset = reinterpret_cast<sptr>(macroStickyStatus.data()) - reinterpret_cast<sptr>(xGetTextPtr());
+        	const sptr currentOffset = reinterpret_cast<sptr>(macroCurrentStatus.data()) - reinterpret_cast<sptr>(xGetTextPtr());
+        	if (!xGetTextPtr() || stickyOffset != static_cast<s32>(stickyOffset) || currentOffset != static_cast<s32>(currentOffset))
+        	{
+        		mVUallocSFLAGc(eax, gprF0, 0);
+        		return;
+        	}
+
+        	_freeX86reg(ecx.GetId());
+        	xMOVZX(ecx, xRegister8(gprF0));
+        	xMOVZX(eax, xRegister16(gprF0));
+        	xSHR(eax, 8);
+        	xSHR(gprF0, 16);
+        	xMOVZX(ecx, ptr8[RTEXTPTR + rcx + stickyOffset]);
+        	xMOVZX(eax, ptr8[RTEXTPTR + rax + currentOffset]);
+        	xSHL(gprF0, 2);
+        	xOR(eax, ecx);
+        	xOR(eax, gprF0);
+        }
+
+        alignas(64) static constexpr auto macroExpandedStatus = [] {
+        	std::array<u32, 4096> values{};
+        	for (u32 bits = 0; bits < values.size(); ++bits)
+        		values[bits] = ((bits >> 3) & 0x18) | ((bits << 11) & 0x1800) | ((bits << 14) & 0x3cf0000);
+        	return values;
+        }();
+
+        // Denormalizes Status Flag; destroys tmp1."""),
+                ("""const x32& tmp1 = ecx, const x32& tmp2 = edx)
+        {
+        	xMOV(tmp2, ptr32[memAddr]);
+        	xMOV(reg, tmp2);
+        	xSHR(reg, 3);
+        	xAND(reg, 0x18);
+
+        	xMOV(tmp1, tmp2);
+        	xSHL(tmp1, 11);
+        	xAND(tmp1, 0x1800);
+        	xOR(reg, tmp1);
+
+        	xSHL(tmp2, 14);
+        	xAND(tmp2, 0x3cf0000);
+        	xOR(reg, tmp2);""", """const x32& tmp1 = ecx)
+        {
+        	xMOV(reg, ptr32[memAddr]);
+        	xAND(reg, 0xfff);
+        	xMOV(reg, ptr32[xComplexAddress(xAddressReg(tmp1), const_cast<u32*>(macroExpandedStatus.data()), xAddressReg(reg.GetId()) * 4)]);"""),
+            ])
+            edit("pcsx2/x86/microVU_Macro.inl", [
+                ("mVUallocSFLAGd(&vu0Regs.VI[REG_STATUS_FLAG].UL, gprF0, eax, ecx);",
+                 "mVUallocSFLAGd(&vu0Regs.VI[REG_STATUS_FLAG].UL, gprF0, eax);"),
+                ("mVUallocSFLAGc(eax, gprF0, 0);", "mVUNormalizeMacroStatus();"),
+            ])
+
+        edit("pcsx2/PerformanceMetrics.h", [
+            ("\tdouble GetCPUThreadAverageTime();", "\tdouble GetCPUThreadAverageTime();\n\tu64 GetCPUThreadTotalTicks();"),
+        ])
+        edit("pcsx2/PerformanceMetrics.cpp", [
+            ("double PerformanceMetrics::GetCPUThreadAverageTime()", """u64 PerformanceMetrics::GetCPUThreadTotalTicks()
+        {
+        	return s_last_cpu_time;
+        }
+
+        double PerformanceMetrics::GetCPUThreadAverageTime()"""),
+        ])
+        edit("pcsx2-uwp/src/UWPHost.cpp", [
+            ("	static u64 s_tracker_generation = 0;", "	static u64 s_tracker_generation = 0;\n\tstatic u64 s_ee_ticks = 0, s_vsyncs = 0;"),
+            ("""	if (!s_line_ms || s_tracker_generation != generation)
+        	{""", """	const u64 ee_ticks = PerformanceMetrics::GetCPUThreadTotalTicks();
+        	const u64 vsyncs = PerformanceMetrics::GetFrameNumber();
+        	if (!s_line_ms || s_tracker_generation != generation)
+        	{
+        		s_ee_ticks = ee_ticks;
+        		s_vsyncs = vsyncs;"""),
+            ("""	s_line_ms = now;
+        	s_fps = s_game_fps = s_ee""", """	if (s_ee_ticks && ee_ticks >= s_ee_ticks && vsyncs > s_vsyncs)
+        	{
+        		const u64 elapsed_cycles = ee_ticks - s_ee_ticks;
+        		const u64 elapsed_vsyncs = vsyncs - s_vsyncs;
+        		Console.WriteLn(fmt::format("CrowPS2 EE thread: {} host cycles / {} vertical syncs ({:.0f} cycles per vertical sync)",
+        			elapsed_cycles, elapsed_vsyncs, double(elapsed_cycles) / double(elapsed_vsyncs)));
+        	}
+        	s_ee_ticks = ee_ticks;
+        	s_vsyncs = vsyncs;
+        	s_line_ms = now;
+        	s_fps = s_game_fps = s_ee"""),
+        ])
+        PYTHON
+        git diff --check
     - name: Configure Jaguar hybrid compiler
       if: inputs.compiler != 'msvc'
       shell: bash
@@ -6015,11 +6150,11 @@ jobs:
           bin/pcsx2-uwp*.exe
           bin/pcsx2-uwp*.pdb
         if-no-files-found: warn
-    - name: Verify and collect the 1.0.11.0 x64 install files
+    - name: Verify and collect the 1.0.12.0 x64 install files
       shell: powershell
       run: |
         $ErrorActionPreference = 'Stop'
-        $version = '1.0.11.0'
+        $version = '1.0.12.0'
         $bundleName = "pcsx2-uwp_${version}_x64"
         $bundles = @(Get-ChildItem SSE4-AppPackages -Recurse -File | Where-Object {
             $_.BaseName -eq $bundleName -and $_.Extension -in '.msixbundle', '.appxbundle'
@@ -6042,15 +6177,15 @@ jobs:
         } finally {
             $archive.Dispose()
         }
-        $kit = 'CrowPS2-Install-1.0.11.0'
+        $kit = 'CrowPS2-Install-1.0.12.0'
         $dep = Join-Path $bundle.DirectoryName 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx'
         New-Item -ItemType Directory -Force (Join-Path $kit 'Dependencies/x64') | Out-Null
         Copy-Item $bundle.FullName (Join-Path $kit $bundle.Name)
         Copy-Item 'SSE4-AppPackages/CrowPS2-V610-LocalTest.cer' (Join-Path $kit "$bundleName.cer")
         Copy-Item $dep (Join-Path $kit 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx')
-    - name: Upload 1.0.11.0 x64 install files
+    - name: Upload 1.0.12.0 x64 install files
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-1.0.11.0-x64-install-${{ github.run_id }}
-        path: CrowPS2-Install-1.0.11.0/
+        name: CrowPS2-1.0.12.0-x64-install-${{ github.run_id }}
+        path: CrowPS2-Install-1.0.12.0/
         if-no-files-found: error
