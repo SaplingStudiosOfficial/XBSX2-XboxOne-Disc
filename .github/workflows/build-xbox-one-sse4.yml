@@ -43,6 +43,16 @@ on:
         type: choice
         options: [simd, scalar]
         default: simd
+      ee_vector_guard:
+        description: 'Compare EE code snapshots in 16-byte groups on eligible blocks'
+        type: choice
+        options: ["on", "off"]
+        default: "on"
+      ee_compare_branch:
+        description: 'Reuse SLTU flags for eligible branches, or disable for a control build'
+        type: choice
+        options: ["on", "off"]
+        default: "on"
       ee_hotspots:
         description: 'Sample EE resume addresses and compiled block sizes in the gameplay log'
         type: choice
@@ -2524,7 +2534,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.6.0"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.8.0"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -5470,6 +5480,146 @@ jobs:
         assert source.count(anchor) == 1
         source = source.replace(anchor, "if (now - s_line_ms < 10000u)")
         path.write_bytes(source.encode().replace(b"\n", eol))
+        PYTHON
+    - name: Reuse EE unsigned comparison flags across empty delay slots
+      if: inputs.ee_compare_branch == 'on'
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+
+        def edit(name, changes):
+            path = Path(name)
+            raw = path.read_bytes()
+            eol = b"\r\n" if b"\r\n" in raw else b"\n"
+            source = raw.decode().replace("\r\n", "\n")
+            for before, after in changes:
+                assert source.count(before) == 1, (name, before)
+                source = source.replace(before, after)
+            path.write_bytes(source.encode().replace(b"\n", eol))
+
+        edit("pcsx2/x86/iR5900.h", [
+            ("extern bool g_recompilingDelaySlot;", """extern bool g_recompilingDelaySlot;
+
+        // Compile-time state for the immediately following equality branch.
+        struct CrowEEUnsignedCompare
+        {
+        	u8* code_end = nullptr;
+        	u32 branch_pc = 0;
+        	u32 result_gpr = 0;
+        };
+        extern CrowEEUnsignedCompare g_crow_ee_unsigned_compare;"""),
+        ])
+        edit("pcsx2/x86/ix86-32/iR5900.cpp", [
+            ("static void recRecompile(const u32 startpc)\n{", """CrowEEUnsignedCompare g_crow_ee_unsigned_compare;
+
+        static void recRecompile(const u32 startpc)
+        {
+        	g_crow_ee_unsigned_compare = {};"""),
+        ])
+        edit("pcsx2/x86/ix86-32/iR5900Arit.cpp", [
+            ("""static void recSLTU_(int info)
+        {
+        	recSLTs_(info, 0);
+        }""", """static void recSLTU_(int info)
+        {
+        	recSLTs_(info, 0);
+        	// The distinct-destination path ends at SETB, which preserves flags.
+        	if (!g_recompilingDelaySlot && _Rd_ != _Rs_ && _Rd_ != _Rt_)
+        		g_crow_ee_unsigned_compare = {xGetPtr(), pc, static_cast<u32>(_Rd_)};
+        }"""),
+        ])
+        edit("pcsx2/x86/ix86-32/iR5900Branch.cpp", [
+            ("static void recSetBranchEQ(int bne, int process)", """static bool CrowTryBranchFromUnsignedCompare(bool bne, bool swapped, u32 branch_pc)
+        {
+        	const auto& compare = g_crow_ee_unsigned_compare;
+        	const u32 result = _Rs_ == 0 ? _Rt_ : _Rt_ == 0 ? _Rs_ : 0;
+        	// A swapped delay slot must have emitted no host code. Any breakpoint,
+        	// ALU operation or other emitted instruction keeps the ordinary compare.
+        	if (!swapped || !result || compare.result_gpr != result ||
+        		compare.branch_pc != branch_pc || compare.code_end != xGetPtr() ||
+        		(g_cpuHasConstReg & ~g_cpuFlushedConstReg))
+        		return false;
+
+        	// GPR writeback is MOV-only. Avoid any other flush until after the Jcc.
+        	for (u32 i = 0; i < iREGCNT_XMM; ++i)
+        	{
+        		if (xmmregs[i].inuse && (xmmregs[i].mode & MODE_WRITE))
+        			return false;
+        	}
+        	for (u32 i = 0; i < iREGCNT_GPR; ++i)
+        	{
+        		if (x86regs[i].inuse && (x86regs[i].mode & MODE_WRITE) && x86regs[i].type != X86TYPE_GPR)
+        			return false;
+        	}
+        	_flushX86regs();
+        	// SLTU produces one when CF is set. This Jcc selects the fallthrough path.
+        	j32Ptr[0] = bne ? JAE32(0) : JB32(0);
+        	return true;
+        }
+
+        static void recSetBranchEQ(int bne, int process)"""),
+            ("""		const bool swap = TrySwapDelaySlot(_Rs_, _Rt_, 0, true);
+
+        		recSetBranchEQ(0, process);""", """		const u32 branch_pc = pc - 4;
+        		const bool swap = TrySwapDelaySlot(_Rs_, _Rt_, 0, true);
+
+        		if (!CrowTryBranchFromUnsignedCompare(false, swap, branch_pc))
+        			recSetBranchEQ(0, process);"""),
+            ("""	const bool swap = TrySwapDelaySlot(_Rs_, _Rt_, 0, true);
+
+        	recSetBranchEQ(1, process);""", """	const u32 branch_pc = pc - 4;
+        	const bool swap = TrySwapDelaySlot(_Rs_, _Rt_, 0, true);
+
+        	if (!CrowTryBranchFromUnsignedCompare(true, swap, branch_pc))
+        		recSetBranchEQ(1, process);"""),
+        ])
+        PYTHON
+    - name: Vectorize eligible EE manual code guards
+      if: inputs.ee_vector_guard == 'on'
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+
+        path = Path("pcsx2/x86/ix86-32/iR5900.cpp")
+        raw = path.read_bytes()
+        eol = b"\r\n" if b"\r\n" in raw else b"\n"
+        source = raw.decode().replace("\r\n", "\n")
+        anchor = '''			u32 lpc = inpage_ptr;
+        			u32 stg = inpage_sz;
+
+        			while (stg > 0)'''
+        replacement = '''			u32 lpc = inpage_ptr;
+        			u32 stg = inpage_sz;
+
+        			// The EE register cache is empty here. XMM0 is scratch at entry.
+        			// Leave small blocks and any non-RAM mapping on the scalar path.
+        			if (stg >= 32 && stg <= 256 && lpc < Ps2MemSize::ExposedRam &&
+        				stg <= Ps2MemSize::ExposedRam - lpc && (lpc & 0xfff) + stg <= 4096)
+        			{
+        				const u32 vector_bytes = stg & ~15u;
+        				xForwardJump32 skip_constants;
+        				xAlignPtr(16);
+        				const u8* snapshot = xGetPtr();
+        				for (u32 offset = 0; offset < vector_bytes; offset += 4)
+        					xWrite32(*reinterpret_cast<const u32*>(PSM(lpc + offset)));
+        				skip_constants.SetTarget();
+
+        				for (u32 offset = 0; offset < vector_bytes; offset += 16)
+        				{
+        					xMOVDQU(xmm0, ptr128[PSM(lpc + offset)]);
+        					xPXOR(xmm0, ptr128[snapshot + offset]);
+        					xPTEST(xmm0, xmm0);
+        					xJNE(DispatchBlockDiscard);
+        				}
+        				lpc += vector_bytes;
+        				stg -= vector_bytes;
+        			}
+
+        			while (stg > 0)'''
+        assert source.count(anchor) == 1
+        path.write_bytes(source.replace(anchor, replacement).encode().replace(b"\n", eol))
         PYTHON
     - name: Configure Jaguar hybrid compiler
       if: inputs.compiler != 'msvc'
