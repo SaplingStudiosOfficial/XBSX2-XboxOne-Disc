@@ -43,6 +43,11 @@ on:
         type: choice
         options: [simd, scalar]
         default: simd
+      ee_shorter_execution:
+        description: 'Compact immediate arithmetic and combine vector guard checks'
+        type: choice
+        options: ["on", "off"]
+        default: "on"
       ee_vector_guard:
         description: 'Compare EE code snapshots in 16-byte groups on eligible blocks'
         type: choice
@@ -2534,7 +2539,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.8.0"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.9.0"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -5620,6 +5625,61 @@ jobs:
         			while (stg > 0)'''
         assert source.count(anchor) == 1
         path.write_bytes(source.replace(anchor, replacement).encode().replace(b"\n", eol))
+        PYTHON
+    - name: Shorten EE immediate adds and combine vector guard checks
+      if: inputs.ee_shorter_execution == 'on'
+      shell: bash
+      env:
+        CROW_VECTOR_GUARD: ${{ inputs.ee_vector_guard }}
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+
+        def edit(file, changes):
+            path = Path(file)
+            raw = path.read_bytes()
+            eol = b"\r\n" if b"\r\n" in raw else b"\n"
+            source = raw.decode().replace("\r\n", "\n")
+            for before, after in changes:
+                assert source.count(before) == 1, (file, before)
+                source = source.replace(before, after)
+            path.write_bytes(source.encode().replace(b"\n", eol))
+
+        arithmetic = "pcsx2/x86/ix86-32/iR5900AritImm.cpp"
+        for width, name, move in [(32, "ADDI", "recMoveStoT"), (64, "DADDI", "recMoveStoT64")]:
+            edit(arithmetic, [(
+                f"\t{move}(info);\n\txADD(xRegister{width}(EEREC_T), _Imm_);",
+                f"""	// LEA combines the copy and add without changing wraparound behavior.
+        	if ((info & PROCESS_EE_S) && EEREC_S != EEREC_T && _Imm_ != 0)
+        		xLEA(xRegister{width}(EEREC_T), ptr[xAddressReg(xRegister64(EEREC_S)) + static_cast<sptr>(_Imm_)]);
+        	else
+        	{{
+        		{move}(info);
+        		xADD(xRegister{width}(EEREC_T), _Imm_);
+        	}}"""
+            )])
+
+        if __import__("os").environ["CROW_VECTOR_GUARD"] == "on":
+            edit("pcsx2/x86/ix86-32/iR5900.cpp", [(
+                """				for (u32 offset = 0; offset < vector_bytes; offset += 16)
+        				{
+        					xMOVDQU(xmm0, ptr128[PSM(lpc + offset)]);""",
+                """				u32 offset = 0;
+        				// Fold differences from each 32-byte pair into one zero test.
+        				for (; offset + 32 <= vector_bytes; offset += 32)
+        				{
+        					xMOVDQU(xmm0, ptr128[PSM(lpc + offset)]);
+        					xPXOR(xmm0, ptr128[snapshot + offset]);
+        					xMOVDQU(xmm1, ptr128[PSM(lpc + offset + 16)]);
+        					xPXOR(xmm1, ptr128[snapshot + offset + 16]);
+        					xPOR(xmm0, xmm1);
+        					xPTEST(xmm0, xmm0);
+        					xJNE(DispatchBlockDiscard);
+        				}
+        				if (offset < vector_bytes)
+        				{
+        					xMOVDQU(xmm0, ptr128[PSM(lpc + offset)]);"""
+            )])
         PYTHON
     - name: Configure Jaguar hybrid compiler
       if: inputs.compiler != 'msvc'
