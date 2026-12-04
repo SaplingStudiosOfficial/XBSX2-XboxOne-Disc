@@ -1,4 +1,4 @@
-name: Build CrowPS2 Alpha 0.1 Adaptive Speed
+name: Build CrowPS2 1.0.10.0 EE Diagnostics
 on:
   workflow_dispatch:
     inputs:
@@ -5681,7 +5681,7 @@ jobs:
         					xMOVDQU(xmm0, ptr128[PSM(lpc + offset)]);"""
             )])
         PYTHON
-    - name: Measure exclusive EE event work and exact tracked block entries
+    - name: Add exclusive EE event measurements and tracked block counts
       shell: bash
       env:
         CROW_EE_PROFILE: ${{ inputs.ee_profile }}
@@ -5959,14 +5959,42 @@ jobs:
           bin/pcsx2-uwp*.exe
           bin/pcsx2-uwp*.pdb
         if-no-files-found: warn
-    - name: Upload installable packages only
+    - name: Verify and collect the 1.0.10.0 x64 install files
+      shell: powershell
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $version = '1.0.10.0'
+        $bundleName = "pcsx2-uwp_${version}_x64"
+        $bundles = @(Get-ChildItem SSE4-AppPackages -Recurse -File | Where-Object {
+            $_.BaseName -eq $bundleName -and $_.Extension -in '.msixbundle', '.appxbundle'
+        })
+        if ($bundles.Count -ne 1) { throw "Expected exactly one $bundleName bundle, found $($bundles.Count)." }
+        $bundle = $bundles[0]
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::OpenRead($bundle.FullName)
+        try {
+            $entry = $archive.GetEntry('AppxMetadata/AppxBundleManifest.xml')
+            if (-not $entry -or -not $archive.GetEntry('AppxSignature.p7x')) { throw 'Bundle manifest or signature missing.' }
+            $reader = [IO.StreamReader]::new($entry.Open())
+            try { [xml]$manifest = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            $identity = $manifest.DocumentElement.SelectSingleNode("*[local-name()='Identity']")
+            $app = $manifest.DocumentElement.SelectSingleNode("*[local-name()='Packages']/*[local-name()='Package' and @Type='application' and @Architecture='x64']")
+            if (-not $identity -or $identity.GetAttribute('Name') -ne 'LocalTest.CrowPS2HailMary' -or
+                $identity.GetAttribute('Version') -ne $version -or -not $app -or $app.GetAttribute('Version') -ne $version) {
+                throw "Unexpected bundle identity, version, or architecture in $($bundle.Name)."
+            }
+        } finally {
+            $archive.Dispose()
+        }
+        $kit = 'CrowPS2-Install-1.0.10.0'
+        $dep = Join-Path $bundle.DirectoryName 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx'
+        New-Item -ItemType Directory -Force (Join-Path $kit 'Dependencies/x64') | Out-Null
+        Copy-Item $bundle.FullName (Join-Path $kit $bundle.Name)
+        Copy-Item 'SSE4-AppPackages/CrowPS2-V610-LocalTest.cer' (Join-Path $kit "$bundleName.cer")
+        Copy-Item $dep (Join-Path $kit 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx')
+    - name: Upload 1.0.10.0 x64 install files
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-Hail-Mary-${{ inputs.ee_jit }}-${{ inputs.ee_cpu }}-${{ inputs.gs_cpu }}-${{ inputs.compiler }}-${{ inputs.cpu_tuning }}-${{ inputs.code_layout }}-drawbuffer-${{ inputs.gta_draw_buffering }}-${{ inputs.disc_prefetch }}-${{ inputs.dx12_upload }}-${{ inputs.ipu_cpu }}-${{ inputs.ee_profile }}-iop-${{ inputs.iop_schedule }}-${{ inputs.cpu_pipeline }}
-        path: |
-          SSE4-AppPackages/**/*.appx
-          SSE4-AppPackages/**/*.appxbundle
-          SSE4-AppPackages/**/*.msix
-          SSE4-AppPackages/**/*.msixbundle
-          SSE4-AppPackages/**/*.cer
+        name: CrowPS2-1.0.10.0-x64-install-${{ github.run_id }}
+        path: CrowPS2-Install-1.0.10.0/
         if-no-files-found: error
