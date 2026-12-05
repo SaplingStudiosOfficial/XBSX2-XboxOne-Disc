@@ -1,4 +1,4 @@
-name: Build CrowPS2 1.0.16.0 IOP fast path + low-sync slices
+name: Build CrowPS2 1.0.17.0 Naruto deep diagnostics
 on:
   workflow_dispatch:
     inputs:
@@ -64,15 +64,15 @@ on:
         options: [lookup, stock]
         default: lookup
       ee_hotspots:
-        description: 'Diagnostic counters and block dumps; adds per-entry work, so leave off for speed testing'
+        description: 'EE hot-block samples and bounded guest/x64 block dumps; diagnostic build only'
         type: choice
         options: ["on", "off"]
-        default: "off"
+        default: "on"
       ee_profile:
-        description: 'Sample EE subsystem timings in log (diagnostic overhead; off for speed tests)'
+        description: 'Sample EE, IOP, VU0/VU1, GS, transfer, and wait timings in log; diagnostic build only'
         type: choice
         options: ["off", sample]
-        default: "off"
+        default: sample
       cpu_pipeline:
         description: 'CPU graphics pipeline: GIF batching and VIF cache (stock for comparison)'
         type: choice
@@ -2543,7 +2543,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.16.0"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.17.0"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -3861,12 +3861,17 @@ jobs:
                         change(f,match.group(),new)
         # Fine-grained diagnostics, only in existing opt-in sampled build. Inclusive wall time, not exclusive CPU time.
         if os.environ.get('EE_PROFILE','off') == 'sample':
-            change('pcsx2/CrowEEProfile.h','enum Unit { Event, IOP, IPU, Compile, GIF, VIF0, VIF1, Count };','enum Unit { Event, IOP, IPU, Compile, GIF, VIF0, VIF1, IRQ, VU0, VU1, Count };')
+            change('pcsx2/CrowEEProfile.h','enum Unit { Event, IOP, IPU, Compile, GIF, VIF0, VIF1, Count };','enum Unit { Event, IOP, IPU, Compile, GIF, VIF0, VIF1, IRQ, VU0, VU1, VU0Run, VU1Run, GS_HWDraw, Count };')
             f='pcsx2/R5900.cpp'
             change(f,'static __fi bool _cpuTestInterrupts()\n{','static __fi bool _cpuTestInterrupts()\n{\n\tstatic thread_local unsigned crow_irq_seq = 9;\n\tCrowEEProfile::Scope crow_irq(CrowEEProfile::IRQ, crow_irq_seq);')
             for i in (0,1):
                 change(f,f'\tCpuVU{i}->ExecuteBlock();',f'\t{{\n\t\tstatic thread_local unsigned crow_vu{i}_seq = {23+i*16};\n\t\tCrowEEProfile::Scope crow_vu{i}(CrowEEProfile::VU{i}, crow_vu{i}_seq);\n\t\tCpuVU{i}->ExecuteBlock();\n\t}}')
-            change('pcsx2-uwp/src/UWPHost.cpp','"VIF1 transfer"};','"VIF1 transfer", "EE DMA interrupt scan (inclusive)", "VU0 on EE thread", "VU1 sync on EE thread"};')
+            change('pcsx2-uwp/src/UWPHost.cpp','"VIF1 transfer"};','"VIF1 transfer", "EE DMA interrupt scan (inclusive)", "VU0 on EE thread", "VU1 sync on EE thread", "VU0 micro execution", "VU1 micro execution", "GS hardware draw CPU"};')
+            change('pcsx2/x86/microVU.cpp','#include "microVU.h"','#include "microVU.h"\n#include "CrowEEProfile.h"')
+            change('pcsx2/x86/microVU.cpp','void recMicroVU0::Execute(u32 cycles)\n{','void recMicroVU0::Execute(u32 cycles)\n{\n\tstatic thread_local unsigned crow_vu0_exec_seq = 37;\n\tCrowEEProfile::Scope crow_vu0_exec(CrowEEProfile::VU0Run, crow_vu0_exec_seq);')
+            change('pcsx2/x86/microVU.cpp','void recMicroVU1::Execute(u32 cycles)\n{','void recMicroVU1::Execute(u32 cycles)\n{\n\tstatic thread_local unsigned crow_vu1_exec_seq = 53;\n\tCrowEEProfile::Scope crow_vu1_exec(CrowEEProfile::VU1Run, crow_vu1_exec_seq);')
+            change('pcsx2/GS/Renderers/HW/GSRendererHW.cpp','#include "GS/GSUtil.h"','#include "GS/GSUtil.h"\n#include "CrowEEProfile.h"')
+            change('pcsx2/GS/Renderers/HW/GSRendererHW.cpp','void GSRendererHW::Draw()\n{','void GSRendererHW::Draw()\n{\n\tstatic thread_local unsigned crow_gs_draw_seq = 71;\n\tCrowEEProfile::Scope crow_gs_draw(CrowEEProfile::GS_HWDraw, crow_gs_draw_seq);')
         print('CrowPS2 V6.6 EE mode:',mode)
         PYTHON
         git diff --check
@@ -6158,11 +6163,11 @@ jobs:
           bin/pcsx2-uwp*.exe
           bin/pcsx2-uwp*.pdb
         if-no-files-found: warn
-    - name: Verify and collect the 1.0.16.0 x64 install files
+    - name: Verify and collect the 1.0.17.0 x64 install files
       shell: powershell
       run: |
         $ErrorActionPreference = 'Stop'
-        $version = '1.0.16.0'
+        $version = '1.0.17.0'
         $bundleName = "pcsx2-uwp_${version}_x64"
         $bundles = @(Get-ChildItem SSE4-AppPackages -Recurse -File | Where-Object {
             $_.BaseName -eq $bundleName -and $_.Extension -in '.msixbundle', '.appxbundle'
@@ -6185,15 +6190,15 @@ jobs:
         } finally {
             $archive.Dispose()
         }
-        $kit = 'CrowPS2-Install-1.0.16.0'
+        $kit = 'CrowPS2-Install-1.0.17.0'
         $dep = Join-Path $bundle.DirectoryName 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx'
         New-Item -ItemType Directory -Force (Join-Path $kit 'Dependencies/x64') | Out-Null
         Copy-Item $bundle.FullName (Join-Path $kit $bundle.Name)
         Copy-Item 'SSE4-AppPackages/CrowPS2-V610-LocalTest.cer' (Join-Path $kit "$bundleName.cer")
         Copy-Item $dep (Join-Path $kit 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx')
-    - name: Upload 1.0.16.0 x64 install files
+    - name: Upload 1.0.17.0 x64 install files
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-1.0.16.0-x64-install-${{ github.run_id }}
-        path: CrowPS2-Install-1.0.16.0/
+        name: CrowPS2-1.0.17.0-x64-install-${{ github.run_id }}
+        path: CrowPS2-Install-1.0.17.0/
         if-no-files-found: error
