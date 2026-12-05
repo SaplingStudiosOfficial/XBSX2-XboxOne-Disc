@@ -5914,7 +5914,7 @@ jobs:
 
         PYTHON
         git diff --check
-    - name: Disable periodic performance telemetry
+    - name: Disable performance telemetry and adaptive sampler
       shell: bash
       run: |
         python - <<'PYTHON'
@@ -5927,16 +5927,68 @@ jobs:
         if start >= 0:
             end = source.index('void Host::OnPerformanceMetricsUpdated()', start)
             source = source[:start] + source[end:]
-        source = source.replace('\tCrowLogEEProfile();\n', '')
-        source, n = re.subn(
-            r'\n\tif \(VMManager::GetState\(\) == VMState::Running\)\n\t\tGvTracker\(\);\n',
-            '\n', source, count=1)
-        assert n == 1, ('expected to remove the periodic tracker call', n)
+        # Remove optional profilers/samplers and their calls from the hot metrics callback.
+        start = source.find('static void CrowLogEEProfile()')
+        if start >= 0:
+            end = source.index('void Host::OnPerformanceMetricsUpdated()', start)
+            source = source[:start] + source[end:]
+        # Remove exact call spellings too; the source may mix tabs/spaces or CRLF.
+        source = source.replace('CrowAdaptiveSample();', '')
+        source = re.sub(r'(?m)^[ \t]*(?:CrowLogEEProfile|GvTracker)\(\);[ \t]*\r?\n', '', source)
+        # The sampler definition and every reference must be gone before compilation.
+        assert 'CrowAdaptiveSample' not in source, 'adaptive sampler survived raw-performance cleanup'
+        assert 'GvTracker' not in source
+        assert 'CrowLogEEProfile' not in source
         assert 'Game Vault: frame rate' not in source
-        assert 'CrowPS2: VPS' not in source
         path.write_text(source)
         PYTHON
         git diff --check
+    - name: Disable adaptive profiles and controls
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+        import re
+
+        vm = Path('pcsx2/VMManager.cpp')
+        source = vm.read_text()
+        source, n = re.subn(r'(?m)^[ \t]*CrowLoadAdaptive\(si\);\s*$',
+            '\tCrowResetAdaptive();\n\tEmuConfig.GS.CrowAdaptiveFrameSkip = false;', source, count=1)
+        assert n == 1, ('adaptive profile loader call', n)
+        vm.write_text(source)
+
+        settings = Path('pcsx2/ImGui/FullscreenUI_Settings.cpp')
+        source = settings.read_text()
+        profile_start = source.index('// CrowPS2 shares these actions between the home settings and the pause menu.')
+        profile_end = source.index('\nvoid FullscreenUI::DrawInterfaceSettingsPage()', profile_start)
+        source = source[:profile_start] + source[profile_end+1:]
+        source = re.sub(r'(?m)^[ \t]*DrawCrowProfileAndMetrics\([^\n]*\);\s*\n', '', source)
+        source = re.sub(r'(?m)^[ \t]*MenuHeading\("Performance Testing \(optional\)"\);\s*\n', '', source)
+        source = re.sub(r'(?m)^[ \t]*DrawToggleSetting\(bsi, "Adaptive EE (?:Underclocking|Cycle Skipping)"[^\n]*\n', '', source)
+        source, n = re.subn(r'(?ms)^\t// The Adaptive profile enables presentation skipping.*?^\tDrawToggleSetting\(bsi, "Adaptive Frame Skip"[^\n]*\n', '', source)
+        assert n <= 1
+        source, n = re.subn(r'(?ms)^\s*DrawToggleSetting\(bsi, "Adaptive Speed Target \(100%\)".*?\);\s*\n', '', source)
+        assert n <= 1
+        assert 'Performance Profile' not in source
+        assert 'Adaptive EE Underclocking' not in source
+        assert 'Adaptive EE Cycle Skipping' not in source
+        assert 'Adaptive Frame Skip' not in source
+        assert 'Adaptive Speed Target' not in source
+        settings.write_text(source)
+
+        internal = Path('pcsx2/ImGui/FullscreenUI_Internal.h')
+        source = internal.read_text()
+        source = source.replace('\tvoid CrowInitializeSettings();\n\tvoid DrawCrowProfileAndMetrics(SettingsInterface* bsi);\n', '')
+        internal.write_text(source)
+
+        fullscreen = Path('pcsx2/ImGui/FullscreenUI.cpp')
+        source = fullscreen.read_text()
+        source = source.replace('\tCrowInitializeSettings();\n', '')
+        source = source.replace('\t\t\tDrawCrowProfileAndMetrics(GetEditingSettingsInterface(false));\n', '')
+        fullscreen.write_text(source)
+        PYTHON
+        git diff --check
+
     - name: Compact EE linked-block cycle accounting
       shell: bash
       run: |
