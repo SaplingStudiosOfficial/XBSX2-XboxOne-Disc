@@ -1794,7 +1794,7 @@ jobs:
         enum class XboxDiscProbeResult { Unknown, NoMedia, Ready, OtherDisc, PS1Disc, PS2Disc };
         XboxDiscProbeResult XboxProbeDiscForAutoBoot(bool inspect);
         #endif''')
-        change('pcsx2/CDVD/Windows/IOCtlSrcXbox.inl', '#include <algorithm>\n#include <cstring>', '#include <algorithm>\n#include <cstring>\n#include "XboxAutoBootProbe.h"')
+        change('pcsx2/CDVD/Windows/IOCtlSrcXbox.inl', '#include <algorithm>\n#include <atomic>\n#include <cstring>', '#include <algorithm>\n#include <atomic>\n#include <cstring>\n#include "XboxAutoBootProbe.h"')
         change('pcsx2/CDVD/Windows/IOCtlSrcXbox.inl', 'u32 timeout_seconds = 20)\n\t{\n\t\tif (!d', 'u32 timeout_seconds = 20, u8* no_media_asc = nullptr)\n\t{\n\t\tif (no_media_asc) *no_media_asc = 0;\n\t\tif (!d')
         change('pcsx2/CDVD/Windows/IOCtlSrcXbox.inl', '''			if (spt.ScsiStatus != 0)
         				return -1;''', '''			if (spt.ScsiStatus != 0)
