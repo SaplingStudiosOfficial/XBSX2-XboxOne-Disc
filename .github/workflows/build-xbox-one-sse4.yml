@@ -6104,7 +6104,14 @@ jobs:
         p.write_bytes(data.replace(old, new))
         PYTHON
         git diff --check
-        rg -n -C 3 "XboxDiscProbeResult::PS1Disc" pcsx2-uwp/src/UWPHost.cpp
+        python - <<'PYTHON'
+        from pathlib import Path
+        data = Path('pcsx2-uwp/src/UWPHost.cpp').read_bytes()
+        assert b'params.source_type = CDVD_SourceType::Disc;' in data
+        assert b'thread.startVM(std::move(params));' in data
+        assert b'Streaming this disc to SwanStation is not available' not in data
+        print('Verified PS1 discs route to CrowPS2 built-in PS1 mode.')
+        PYTHON
     - name: Build and sign SSE4 package
       shell: powershell
       env:
