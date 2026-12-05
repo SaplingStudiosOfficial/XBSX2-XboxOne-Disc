@@ -1,4 +1,4 @@
-name: Build CrowPS2 1.0.18.0 Naruto performance bundle
+name: Build CrowPS2 1.0.18.0 Naruto EE performance pass
 on:
   workflow_dispatch:
     inputs:
@@ -1115,11 +1115,10 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     steps:
-    - name: Record fixed optimization bundle
+    - name: Record fixed Naruto performance profile
       shell: bash
       run: |
-        echo "CrowPS2 1.0.18.0 Naruto performance bundle" >> "$GITHUB_STEP_SUMMARY"
-        echo "EE JIT: ee-fast; EE event/DMA: bundle; GS CPU: packed; graphics pipeline: batched; VU status: lookup; IOP slice: 1536 cycles; deep profiling: off" >> "$GITHUB_STEP_SUMMARY"
+        echo "CrowPS2 1.0.18.0; EE JIT ee-fast; EE event/DMA bundle; packed GS; batched graphics; 1536-cycle IOP slice; performance telemetry off" >> "$GITHUB_STEP_SUMMARY"
     - name: Checkout exact Game Vault source revision
       uses: actions/checkout@v5
       with:
@@ -2626,26 +2625,6 @@ jobs:
         PYTHON
         git diff --check
         git diff --stat
-    - name: Improve performance diagnostic logging
-      shell: bash
-      run: |
-        python - <<'PYTHON'
-        from pathlib import Path
-        p=Path('pcsx2-uwp/src/UWPHost.cpp')
-        d=p.read_bytes()
-        def change(old,new):
-            global d
-            a,b=old.encode(),new.encode()
-            assert d.count(a)==1, old
-            d=d.replace(a,b)
-        change('s_fps = 0, s_ee = 0', 's_fps = 0, s_game_fps = 0, s_ee = 0')
-        change('s_fps += PerformanceMetrics::GetFPS();', 's_fps += PerformanceMetrics::GetFPS();\n\ts_game_fps += PerformanceMetrics::GetInternalFPS();')
-        change('Game Vault: frame rate {:.0f}, speed {:.0f}%', 'CrowPS2: VPS {:.1f}, internal FPS {:.1f}, speed {:.1f}%')
-        change('s_fps / n, s_speed / n, s_worst', 's_fps / n, s_game_fps / n, s_speed / n, s_worst')
-        change('s_fps = s_ee = s_gs', 's_fps = s_game_fps = s_ee = s_gs')
-        p.write_bytes(d)
-        PYTHON
-        git diff --check
     - name: Optional GTA draw buffering experiment
       shell: bash
       env:
@@ -5471,30 +5450,6 @@ jobs:
         				CrowDumpEEBlock(*block, game_crc);''')
         path.write_bytes(source.encode().replace(b"\n", eol))
         PYTHON
-    - name: Log effective settings and fixed-interval gameplay summaries
-      shell: bash
-      run: |
-        python - <<'PYTHON'
-        from pathlib import Path
-
-        path = Path("pcsx2-uwp/src/UWPHost.cpp")
-        raw = path.read_bytes()
-        eol = b"\r\n" if b"\r\n" in raw else b"\n"
-        source = raw.decode().replace("\r\n", "\n")
-        anchor = "void Host::OnVMStarted()\n{"
-        assert source.count(anchor) == 1
-        source = source.replace(anchor, anchor + """
-        	Console.WriteLn(fmt::format("CrowPS2 diagnostics: source {}, renderer {}, internal scale {:.2f}x, GS frame queue {}, readback mode {}, "
-        		"VSync {}, MTVU {}, thread pinning {}, EE rate {}, EE skip {}, adaptive EE active {}",
-        		static_cast<int>(CDVDsys_GetSourceType()), static_cast<int>(EmuConfig.GS.Renderer), EmuConfig.GS.UpscaleMultiplier,
-        		EmuConfig.GS.VsyncQueueSize, static_cast<int>(EmuConfig.GS.HWDownloadMode), int(EmuConfig.GS.VsyncEnable),
-        		int(EmuConfig.Speedhacks.vuThread), int(EmuConfig.EnableThreadPinning), int(EmuConfig.Speedhacks.EECycleRate),
-        		int(EmuConfig.Speedhacks.EECycleSkip), int(VMManager::CrowAdaptiveEEMode())));""")
-        anchor = "if (now - s_line_ms < (s_slow ? 10000u : 60000u))"
-        assert source.count(anchor) == 1
-        source = source.replace(anchor, "if (now - s_line_ms < 10000u)")
-        path.write_bytes(source.encode().replace(b"\n", eol))
-        PYTHON
     - name: Reuse EE unsigned comparison flags across empty delay slots
       if: inputs.ee_compare_branch == 'on'
       shell: bash
@@ -5862,7 +5817,7 @@ jobs:
         edit("pcsx2/x86/microVU_IR.h", allocator)
         edit("pcsx2/x86/microVU_Upper.inl", upper)
         PYTHON
-    - name: Shorten VU0 status conversions and report EE thread cycle cost
+    - name: Shorten VU0 status conversions
       shell: bash
       env:
         CROW_VU_STATUS: ${{ inputs.vu_status }}
@@ -5956,39 +5911,58 @@ jobs:
                 ("mVUallocSFLAGc(eax, gprF0, 0);", "mVUNormalizeMacroStatus();"),
             ])
 
-        edit("pcsx2/PerformanceMetrics.h", [
-            ("\tdouble GetCPUThreadAverageTime();", "\tdouble GetCPUThreadAverageTime();\n\tu64 GetCPUThreadTotalTicks();"),
-        ])
-        edit("pcsx2/PerformanceMetrics.cpp", [
-            ("double PerformanceMetrics::GetCPUThreadAverageTime()", """u64 PerformanceMetrics::GetCPUThreadTotalTicks()
-        {
-        	return s_last_cpu_time;
-        }
 
-        double PerformanceMetrics::GetCPUThreadAverageTime()"""),
-        ])
-        edit("pcsx2-uwp/src/UWPHost.cpp", [
-            ("	static u64 s_tracker_generation = 0;", "	static u64 s_tracker_generation = 0;\n\tstatic u64 s_ee_ticks = 0, s_vsyncs = 0;"),
-            ("""	if (!s_line_ms || s_tracker_generation != generation)
-        	{""", """	const u64 ee_ticks = PerformanceMetrics::GetCPUThreadTotalTicks();
-        	const u64 vsyncs = PerformanceMetrics::GetFrameNumber();
-        	if (!s_line_ms || s_tracker_generation != generation)
-        	{
-        		s_ee_ticks = ee_ticks;
-        		s_vsyncs = vsyncs;"""),
-            ("""	s_line_ms = now;
-        	s_fps = s_game_fps = s_ee""", """	if (s_ee_ticks && ee_ticks >= s_ee_ticks && vsyncs > s_vsyncs)
-        	{
-        		const u64 elapsed_cycles = ee_ticks - s_ee_ticks;
-        		const u64 elapsed_vsyncs = vsyncs - s_vsyncs;
-        		Console.WriteLn(fmt::format("CrowPS2 EE thread: {} host cycles / {} vertical syncs ({:.0f} cycles per vertical sync)",
-        			elapsed_cycles, elapsed_vsyncs, double(elapsed_cycles) / double(elapsed_vsyncs)));
-        	}
-        	s_ee_ticks = ee_ticks;
-        	s_vsyncs = vsyncs;
-        	s_line_ms = now;
-        	s_fps = s_game_fps = s_ee"""),
-        ])
+        PYTHON
+        git diff --check
+    - name: Disable periodic performance telemetry
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+        import re
+
+        path = Path('pcsx2-uwp/src/UWPHost.cpp')
+        source = path.read_text()
+        start = source.find('// Game Vault tracker')
+        if start >= 0:
+            end = source.index('void Host::OnPerformanceMetricsUpdated()', start)
+            source = source[:start] + source[end:]
+        source = source.replace('\tCrowLogEEProfile();\n', '')
+        source, n = re.subn(
+            r'\n\tif \(VMManager::GetState\(\) == VMState::Running\)\n\t\tGvTracker\(\);\n',
+            '\n', source, count=1)
+        assert n == 1, ('expected to remove the periodic tracker call', n)
+        assert 'Game Vault: frame rate' not in source
+        assert 'CrowPS2: VPS' not in source
+        path.write_text(source)
+        PYTHON
+        git diff --check
+    - name: Compact EE linked-block cycle accounting
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+
+        path = Path('pcsx2/x86/ix86-32/iR5900.cpp')
+        raw = path.read_bytes()
+        eol = b'\r\n' if b'\r\n' in raw else b'\n'
+        source = raw.decode().replace('\r\n', '\n')
+        old = (
+            "\t\txMOV(rax, ptr64[&cpuRegs.cycle]);\n"
+            "\t\txADD(rax, scaleblockcycles());\n"
+            "\t\txMOV(ptr64[&cpuRegs.cycle], rax); // update cycles\n"
+            "\t\txSUB(rax, ptr64[&cpuRegs.nextEventCycle]);"
+        )
+        new = (
+            "\t\t// Commit the cycle increment directly, then compare the updated total.\n"
+            "\t\t// This removes the temporary-register add/store round trip at each linked exit.\n"
+            "\t\txADD(ptr64[&cpuRegs.cycle], scaleblockcycles());\n"
+            "\t\txMOV(rax, ptr64[&cpuRegs.cycle]);\n"
+            "\t\txCMP(rax, ptr64[&cpuRegs.nextEventCycle]);"
+        )
+        assert source.count(old) == 1, ('expected one EE event-exit sequence', source.count(old))
+        source = source.replace(old, new, 1)
+        path.write_bytes(source.encode().replace(b'\n', eol))
         PYTHON
         git diff --check
     - name: Configure Jaguar hybrid compiler
