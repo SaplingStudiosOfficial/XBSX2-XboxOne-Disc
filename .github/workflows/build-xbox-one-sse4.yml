@@ -1,4 +1,4 @@
-name: Build CrowPS2 1.0.13.1 SwanStation Handoff (based on 1.0.13.0)
+name: Build CrowPS2 1.0.13.2 PS1 Disc Detection Preview (based on 1.0.13.0)
 on:
   workflow_dispatch:
     inputs:
@@ -1637,7 +1637,7 @@ jobs:
         {
         using Byte = std::uint8_t;
         using U32 = std::uint32_t;
-        enum class DiscKind { Unreadable, Other, PS2 };
+        enum class DiscKind { Unreadable, Other, PS1, PS2 };
         inline U32 LE32(const Byte* p)
         {
             return U32(p[0]) | (U32(p[1]) << 8) | (U32(p[2]) << 16) | (U32(p[3]) << 24);
@@ -1647,7 +1647,7 @@ jobs:
         {
             return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) { return Upper(x) == Upper(y); });
         }
-        inline bool HasBoot2(std::string_view text)
+        inline bool HasBootKey(std::string_view text, std::string_view boot_key)
         {
             while (!text.empty())
             {
@@ -1662,7 +1662,7 @@ jobs:
                     {
                         auto key = line.substr(0, eq);
                         const auto last = key.find_last_not_of(" \t");
-                        if (last != std::string_view::npos && EqualsIgnoreCase(key.substr(0, last + 1), "BOOT2"))
+                        if (last != std::string_view::npos && EqualsIgnoreCase(key.substr(0, last + 1), boot_key))
                         {
                             auto value = line.substr(eq + 1);
                             const auto first = value.find_first_not_of(" \t");
@@ -1677,7 +1677,7 @@ jobs:
             return false;
         }
         // read(lba, buffer) reads exactly one 2048-byte logical sector.
-        template<typename Read> DiscKind IdentifyPS2(Read&& read)
+        template<typename Read> DiscKind IdentifyPlayStationDisc(Read&& read)
         {
             std::array<Byte, 2048> sector{};
             U32 root = 0, bytes = 0, volume = 0;
@@ -1696,6 +1696,7 @@ jobs:
             if (!root || !bytes || root >= volume) return DiscKind::Other;
             const U32 blocks = (bytes - 1) / 2048 + 1;
             if (blocks > 64 || blocks > volume - root) return DiscKind::Other;
+            bool has_psx_exe = false;
             for (U32 block = 0; block < blocks; ++block)
             {
                 if (!read(root + block, sector.data())) return DiscKind::Unreadable;
@@ -1710,6 +1711,8 @@ jobs:
                     if (name_len > len - 33) return DiscKind::Other;
                     std::string_view name(reinterpret_cast<const char*>(e + 33), name_len);
                     name = name.substr(0, name.find(';'));
+                    if (!(e[25] & 2) && EqualsIgnoreCase(name, "PSX.EXE"))
+                        has_psx_exe = true;
                     if (!(e[25] & 2) && EqualsIgnoreCase(name, "SYSTEM.CNF"))
                     {
                         const U32 file = LE32(e + 2), size = LE32(e + 10);
@@ -1718,12 +1721,15 @@ jobs:
                         std::array<Byte, 8192> cnf{};
                         for (U32 b = 0; b < (size - 1) / 2048 + 1; ++b)
                             if (!read(file + b, cnf.data() + 2048 * b)) return DiscKind::Unreadable;
-                        return HasBoot2(std::string_view(reinterpret_cast<const char*>(cnf.data()), size)) ? DiscKind::PS2 : DiscKind::Other;
+                        const std::string_view config(reinterpret_cast<const char*>(cnf.data()), size);
+                        if (HasBootKey(config, "BOOT2")) return DiscKind::PS2;
+                        if (HasBootKey(config, "BOOT")) return DiscKind::PS1;
+                        return DiscKind::Other;
                     }
                     pos += len;
                 }
             }
-            return DiscKind::Other;
+            return has_psx_exe ? DiscKind::PS1 : DiscKind::Other;
         }
         } // namespace XboxAutoBoot
         ''', encoding='utf-8')
@@ -1731,7 +1737,7 @@ jobs:
         change('pcsx2/CDVD/CDVDdiscReader.h', 'void GetValidDrive(std::string& drive);', '''void GetValidDrive(std::string& drive);
         #if defined(WINRT_XBOX)
         // Standalone read-only probe; never changes the emulator's active CDVD source.
-        enum class XboxDiscProbeResult { Unknown, NoMedia, Ready, OtherDisc, PS2Disc };
+        enum class XboxDiscProbeResult { Unknown, NoMedia, Ready, OtherDisc, PS1Disc, PS2Disc };
         XboxDiscProbeResult XboxProbeDiscForAutoBoot(bool inspect);
         #endif''')
         change('pcsx2/CDVD/Windows/IOCtlSrcXbox.inl', '#include <algorithm>\n#include <cstring>', '#include <algorithm>\n#include <cstring>\n#include "XboxAutoBootProbe.h"')
@@ -1792,8 +1798,9 @@ jobs:
         			std::memcpy(dest, raw + (raw[15] == 2 ? 24 : 16), 2048);
         			return true;
         		};
-        		switch (XboxAutoBoot::IdentifyPS2(read))
+        		switch (XboxAutoBoot::IdentifyPlayStationDisc(read))
         		{
+        			case XboxAutoBoot::DiscKind::PS1: return XboxDiscProbeResult::PS1Disc;
         			case XboxAutoBoot::DiscKind::PS2: return XboxDiscProbeResult::PS2Disc;
         			case XboxAutoBoot::DiscKind::Other: return XboxDiscProbeResult::OtherDisc;
         			default: return XboxDiscProbeResult::Unknown;
@@ -1872,6 +1879,11 @@ jobs:
         		if (s_auto_disc_generation != s_vm_generation.load(std::memory_order_acquire) || !XboxAutoDiscEligible()) return;
         		if (result == XboxDiscProbeResult::NoMedia)
         			s_auto_disc_consumed = false;
+        		else if (result == XboxDiscProbeResult::PS1Disc && !s_auto_disc_consumed)
+        		{
+        			s_auto_disc_consumed = true;
+        			Host::ReportErrorAsync("PS1 disc detected", "Streaming this disc to SwanStation is not available in this build.");
+        		}
         		else if (result == XboxDiscProbeResult::OtherDisc)
         			s_auto_disc_consumed = true;
         		else if (result == XboxDiscProbeResult::PS2Disc && !s_auto_disc_consumed)
@@ -2543,7 +2555,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.13.1"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.13.2"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -6186,11 +6198,11 @@ jobs:
           bin/pcsx2-uwp*.exe
           bin/pcsx2-uwp*.pdb
         if-no-files-found: warn
-    - name: Verify and collect the 1.0.13.1 x64 install files
+    - name: Verify and collect the 1.0.13.2 x64 install files
       shell: powershell
       run: |
         $ErrorActionPreference = 'Stop'
-        $version = '1.0.13.1'
+        $version = '1.0.13.2'
         $bundleName = "pcsx2-uwp_${version}_x64"
         $bundles = @(Get-ChildItem SSE4-AppPackages -Recurse -File | Where-Object {
             $_.BaseName -eq $bundleName -and $_.Extension -in '.msixbundle', '.appxbundle'
@@ -6213,15 +6225,15 @@ jobs:
         } finally {
             $archive.Dispose()
         }
-        $kit = 'CrowPS2-Install-1.0.13.1'
+        $kit = 'CrowPS2-Install-1.0.13.2'
         $dep = Join-Path $bundle.DirectoryName 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx'
         New-Item -ItemType Directory -Force (Join-Path $kit 'Dependencies/x64') | Out-Null
         Copy-Item $bundle.FullName (Join-Path $kit $bundle.Name)
         Copy-Item 'SSE4-AppPackages/CrowPS2-V610-LocalTest.cer' (Join-Path $kit "$bundleName.cer")
         Copy-Item $dep (Join-Path $kit 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx')
-    - name: Upload 1.0.13.1 x64 install files
+    - name: Upload 1.0.13.2 x64 install files
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-1.0.13.1-x64-install-${{ github.run_id }}
-        path: CrowPS2-Install-1.0.13.1/
+        name: CrowPS2-1.0.13.2-x64-install-${{ github.run_id }}
+        path: CrowPS2-Install-1.0.13.2/
         if-no-files-found: error
