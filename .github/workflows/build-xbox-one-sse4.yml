@@ -1,4 +1,4 @@
-name: Build CrowPS2 1.0.13.2 PS1 Disc Detection Preview (based on 1.0.13.0)
+name: Build CrowPS2 1.0.13.3 PS1 Disc Autoboot (based on 1.0.13.0)
 on:
   workflow_dispatch:
     inputs:
@@ -2555,7 +2555,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.13.2"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.13.3"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -6118,6 +6118,21 @@ jobs:
         PYTHON
         git diff --check
         git diff -- pcsx2-uwp/src/main.cpp
+    - name: Boot detected PS1 discs in the built-in PS1 mode
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+
+        p = Path('pcsx2-uwp/src/UWPHost.cpp')
+        data = p.read_bytes()
+        old = b'Host::ReportErrorAsync("PS1 disc detected", "Streaming this disc to SwanStation is not available in this build.");'
+        new = b'VMBootParameters params;\n\t\t\tparams.filename = "disc:";\n\t\t\tparams.source_type = CDVD_SourceType::Disc;\n\t\t\tthread.startVM(std::move(params));'
+        assert data.count(old) == 1, f'Expected one PS1 detection message, found {data.count(old)}'
+        p.write_bytes(data.replace(old, new))
+        PYTHON
+        git diff --check
+        rg -n -C 3 "XboxDiscProbeResult::PS1Disc" pcsx2-uwp/src/UWPHost.cpp
     - name: Build and sign SSE4 package
       shell: powershell
       env:
@@ -6198,11 +6213,11 @@ jobs:
           bin/pcsx2-uwp*.exe
           bin/pcsx2-uwp*.pdb
         if-no-files-found: warn
-    - name: Verify and collect the 1.0.13.2 x64 install files
+    - name: Verify and collect the 1.0.13.3 x64 install files
       shell: powershell
       run: |
         $ErrorActionPreference = 'Stop'
-        $version = '1.0.13.2'
+        $version = '1.0.13.3'
         $bundleName = "pcsx2-uwp_${version}_x64"
         $bundles = @(Get-ChildItem SSE4-AppPackages -Recurse -File | Where-Object {
             $_.BaseName -eq $bundleName -and $_.Extension -in '.msixbundle', '.appxbundle'
@@ -6225,15 +6240,15 @@ jobs:
         } finally {
             $archive.Dispose()
         }
-        $kit = 'CrowPS2-Install-1.0.13.2'
+        $kit = 'CrowPS2-Install-1.0.13.3'
         $dep = Join-Path $bundle.DirectoryName 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx'
         New-Item -ItemType Directory -Force (Join-Path $kit 'Dependencies/x64') | Out-Null
         Copy-Item $bundle.FullName (Join-Path $kit $bundle.Name)
         Copy-Item 'SSE4-AppPackages/CrowPS2-V610-LocalTest.cer' (Join-Path $kit "$bundleName.cer")
         Copy-Item $dep (Join-Path $kit 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx')
-    - name: Upload 1.0.13.2 x64 install files
+    - name: Upload 1.0.13.3 x64 install files
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-1.0.13.2-x64-install-${{ github.run_id }}
-        path: CrowPS2-Install-1.0.13.2/
+        name: CrowPS2-1.0.13.3-x64-install-${{ github.run_id }}
+        path: CrowPS2-Install-1.0.13.3/
         if-no-files-found: error
