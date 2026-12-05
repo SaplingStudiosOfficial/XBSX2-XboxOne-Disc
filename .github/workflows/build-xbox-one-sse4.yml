@@ -6270,10 +6270,14 @@ jobs:
             'WinRT collections include')
         source_text = replace_once(
             source_text,
-            '#include \"common/Path.h\"',
             '#include "common/Path.h"',
             '#include "common/Path.h"\n#include "common/FileSystem.h"\n#include "common/RedtapeWindows.h"\n#include <cwchar>',
-        source_text = replace_once(source_text, 'ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground);', 'ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs);', 'progress panel background')
+            'PS1 BIOS filesystem includes')
+        source_text = replace_once(
+            source_text,
+            'ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground);',
+            'ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs);',
+            'progress panel background')
         source_text = replace_once(
             source_text,
             'return (b & button) != B::None ? 1 : 0;',
@@ -6334,7 +6338,9 @@ jobs:
                             return;
                         }
                         s_runtime.source_image.resize(static_cast<size_t>(bytes));
-                        constexpr u32 sectors_per_read = 16;
+                        // IOCtlSrcXbox batches at most 27 raw sectors (63.5 KiB) per SCSI command.
+                        // Match that limit to minimize drive round-trips during the initial RAM read.
+                        constexpr u32 sectors_per_read = 27;
                         for (u32 sector = 0; sector < drive->GetSectorCount();)
                         {
                             if (!s_runtime.running.load(std::memory_order_acquire))
