@@ -1,4 +1,4 @@
-name: Build CrowPS2 1.0.13.3 PS1 Disc Autoboot (based on 1.0.13.0)
+name: Build CrowPS2 1.0.13.4 PSX Native (based on known-good 1.0.13.3)
 on:
   workflow_dispatch:
     inputs:
@@ -2555,7 +2555,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.13.3"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.13.4"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -6090,35 +6090,7 @@ jobs:
       with:
         path: deps
         key: uwp-sse4-windows-2022-${{ hashFiles('.github/workflows/scripts/uwp/build-dependencies-uwp.bat', '.github/workflows/scripts/common/*.patch') }}
-    - name: Add PS1 image handoff to RetroArch SwanStation
-      shell: bash
-      run: |
-        python - <<'PYTHON'
-        from pathlib import Path
-
-        p = Path('pcsx2-uwp/src/main.cpp')
-        data = p.read_bytes()
-        nl = b'\r\n' if b'\r\n' in data else b'\n'
-
-        def change(old, new):
-            global data
-            old_b = old.encode().replace(b'\n', nl)
-            new_b = new.encode().replace(b'\n', nl)
-            count = data.count(old_b)
-            assert count == 1, f'Expected one match, found {count}'
-            data = data.replace(old_b, new_b)
-
-        change('#include "pcsx2/VMManager.h"',
-               '#include "pcsx2/VMManager.h"\n#include "pcsx2/GameList.h"')
-
-        old = "\t\tstd::string gamePath = filePath.str();\n\t\tif (!gamePath.empty())\n\t\t{\n\t\t\tVMBootParameters params;"
-        new = "\t\tstd::string gamePath = filePath.str();\n\t\tif (!gamePath.empty() && gamePath.rfind(\"disc:\", 0) != 0)\n\t\t{\n\t\t\tGameList::Entry ps1_entry;\n\t\t\tif (GameList::PopulateEntryFromPath(gamePath, &ps1_entry) &&\n\t\t\t\tps1_entry.type == GameList::EntryType::PS1Disc)\n\t\t\t{\n\t\t\t\t// RetroArch UWP hosts the SwanStation Libretro core on Xbox One.\n\t\t\t\tconst std::string command = \"retroarch -L cores\\\\swanstation_libretro.dll \\\"\" + gamePath + \"\\\"\";\n\t\t\t\twinrt::hstring target = L\"retroarch:?cmd=\" +\n\t\t\t\t\twinrt::Windows::Foundation::Uri::EscapeComponent(winrt::to_hstring(command));\n\t\t\t\tif (!m_launchOnExit.empty())\n\t\t\t\t\ttarget = target + L\"&launchOnExit=\" +\n\t\t\t\t\t\twinrt::Windows::Foundation::Uri::EscapeComponent(m_launchOnExit);\n\t\t\t\tVMBootParameters fallback;\n\t\t\t\tfallback.filename = gamePath;\n\t\t\t\tfallback.source_type = CDVD_SourceType::Iso;\n\t\t\t\ttry\n\t\t\t\t{\n\t\t\t\t\tauto launch = Windows::System::Launcher::LaunchUriAsync(\n\t\t\t\t\t\tWindows::Foundation::Uri(target));\n\t\t\t\t\tlaunch.Completed([this, fallback = std::move(fallback)](auto&& operation, auto&&) mutable {\n\t\t\t\t\t\ttry\n\t\t\t\t\t\t{\n\t\t\t\t\t\t\tif (operation.GetResults())\n\t\t\t\t\t\t\t{\n\t\t\t\t\t\t\t\tCoreApplication::Exit();\n\t\t\t\t\t\t\t\treturn;\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t}\n\t\t\t\t\t\tcatch (...) {}\n\t\t\t\t\t\tHost::ReportErrorAsync(TRANSLATE_SV(\"UWPHost\", \"SwanStation handoff failed\"),\n\t\t\t\t\t\t\t\"Install RetroArch UWP and its SwanStation core, then try this PS1 image again.\");\n\t\t\t\t\t\tif (g_emu_thread)\n\t\t\t\t\t\t\tBootGame(std::move(fallback));\n\t\t\t\t\t\telse\n\t\t\t\t\t\t\tm_autoboot = std::move(fallback);\n\t\t\t\t\t});\n\t\t\t\t\treturn;\n\t\t\t\t}\n\t\t\t\tcatch (...)\n\t\t\t\t{\n\t\t\t\t\tHost::ReportErrorAsync(TRANSLATE_SV(\"UWPHost\", \"SwanStation handoff failed\"),\n\t\t\t\t\t\t\"Install RetroArch UWP and its SwanStation core, then try this PS1 image again.\");\n\t\t\t\t}\n\t\t\t}\n\t\t\tVMBootParameters params;"
-        change(old, new)
-        p.write_bytes(data)
-        PYTHON
-        git diff --check
-        git diff -- pcsx2-uwp/src/main.cpp
-    - name: Boot detected PS1 discs in the built-in PS1 mode
+    - name: Boot detected PS1 discs with CrowPS2 built-in PS1 mode
       shell: bash
       run: |
         python - <<'PYTHON'
@@ -6213,11 +6185,11 @@ jobs:
           bin/pcsx2-uwp*.exe
           bin/pcsx2-uwp*.pdb
         if-no-files-found: warn
-    - name: Verify and collect the 1.0.13.3 x64 install files
+    - name: Verify and collect the 1.0.13.4 x64 install files
       shell: powershell
       run: |
         $ErrorActionPreference = 'Stop'
-        $version = '1.0.13.3'
+        $version = '1.0.13.4'
         $bundleName = "pcsx2-uwp_${version}_x64"
         $bundles = @(Get-ChildItem SSE4-AppPackages -Recurse -File | Where-Object {
             $_.BaseName -eq $bundleName -and $_.Extension -in '.msixbundle', '.appxbundle'
@@ -6240,15 +6212,15 @@ jobs:
         } finally {
             $archive.Dispose()
         }
-        $kit = 'CrowPS2-Install-1.0.13.3'
+        $kit = 'CrowPS2-Install-1.0.13.4'
         $dep = Join-Path $bundle.DirectoryName 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx'
         New-Item -ItemType Directory -Force (Join-Path $kit 'Dependencies/x64') | Out-Null
         Copy-Item $bundle.FullName (Join-Path $kit $bundle.Name)
         Copy-Item 'SSE4-AppPackages/CrowPS2-V610-LocalTest.cer' (Join-Path $kit "$bundleName.cer")
         Copy-Item $dep (Join-Path $kit 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx')
-    - name: Upload 1.0.13.3 x64 install files
+    - name: Upload 1.0.13.4 x64 install files
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-1.0.13.3-x64-install-${{ github.run_id }}
-        path: CrowPS2-Install-1.0.13.3/
+        name: CrowPS2-1.0.13.4-x64-install-${{ github.run_id }}
+        path: CrowPS2-Install-1.0.13.4/
         if-no-files-found: error
