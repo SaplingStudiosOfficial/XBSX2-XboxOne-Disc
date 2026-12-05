@@ -1,4 +1,4 @@
-name: Build CrowPS2 1.0.13.5 PCSX-ReARMed (based on 1.0.13.4)
+name: Build CrowPS2 1.0.13.6 PCSX-ReARMed (fix Windows cdriso headers; based on 1.0.13.5)
 on:
   workflow_dispatch:
     inputs:
@@ -2555,7 +2555,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.13.5"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.13.6"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -6131,11 +6131,15 @@ jobs:
       with:
         msystem: MINGW64
         update: true
-        install: make mingw-w64-x86_64-gcc mingw-w64-x86_64-zlib
+        install: make git mingw-w64-x86_64-gcc mingw-w64-x86_64-zlib
     - name: Build the PCSX-ReARMed x64 core
       shell: msys2 {0}
       run: |
         cd pcsx-rearmed
+        # With libretro VFS disabled, cdriso.c uses fstat() for image sizing.
+        # Its Windows branch omitted the declarations required by MinGW.
+        sed -i '0,/^#ifdef _WIN32$/{s/^#ifdef _WIN32$/#ifdef _WIN32\n#include <sys\/types.h>\n#include <sys\/stat.h>/}' libpcsxcore/cdriso.c
+        grep -A3 -m1 '^#ifdef _WIN32$' libpcsxcore/cdriso.c
         make -f Makefile.libretro platform=win ARCH=x86_64 DYNAREC=lightrec HAVE_CHD=0 HAVE_PHYSICAL_CDROM=0 USE_LIBRETRO_VFS=0 USE_ASYNC_CDROM=0 USE_ASYNC_GPU=0 USE_ASYNC_SPU=0 -j2
         test -f pcsx_rearmed_libretro.dll
         mkdir -p ../pcsx2-uwp/resources
@@ -6350,11 +6354,11 @@ jobs:
           bin/pcsx2-uwp*.exe
           bin/pcsx2-uwp*.pdb
         if-no-files-found: warn
-    - name: Verify and collect the 1.0.13.5 x64 install files
+    - name: Verify and collect the 1.0.13.6 x64 install files
       shell: powershell
       run: |
         $ErrorActionPreference = 'Stop'
-        $version = '1.0.13.5'
+        $version = '1.0.13.6'
         $bundleName = "pcsx2-uwp_${version}_x64"
         $bundles = @(Get-ChildItem SSE4-AppPackages -Recurse -File | Where-Object {
             $_.BaseName -eq $bundleName -and $_.Extension -in '.msixbundle', '.appxbundle'
@@ -6377,15 +6381,15 @@ jobs:
         } finally {
             $archive.Dispose()
         }
-        $kit = 'CrowPS2-Install-1.0.13.5'
+        $kit = 'CrowPS2-Install-1.0.13.6'
         $dep = Join-Path $bundle.DirectoryName 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx'
         New-Item -ItemType Directory -Force (Join-Path $kit 'Dependencies/x64') | Out-Null
         Copy-Item $bundle.FullName (Join-Path $kit $bundle.Name)
         Copy-Item 'SSE4-AppPackages/CrowPS2-V610-LocalTest.cer' (Join-Path $kit "$bundleName.cer")
         Copy-Item $dep (Join-Path $kit 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx')
-    - name: Upload 1.0.13.5 x64 install files
+    - name: Upload 1.0.13.6 x64 install files
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-1.0.13.5-x64-install-${{ github.run_id }}
-        path: CrowPS2-Install-1.0.13.5/
+        name: CrowPS2-1.0.13.6-x64-install-${{ github.run_id }}
+        path: CrowPS2-Install-1.0.13.6/
         if-no-files-found: error
