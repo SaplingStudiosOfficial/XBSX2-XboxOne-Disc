@@ -6093,61 +6093,15 @@ jobs:
             old_b = old.encode().replace(b'\n', nl)
             new_b = new.encode().replace(b'\n', nl)
             count = data.count(old_b)
-            assert count == 1, f'Expected one match for {old[:100]!r}, found {count}'
+            assert count == 1, f'Expected one match, found {count}'
             data = data.replace(old_b, new_b)
 
         change('#include "pcsx2/VMManager.h"',
                '#include "pcsx2/VMManager.h"\n#include "pcsx2/GameList.h"')
-        change('''\t\tstd::string gamePath = filePath.str();
-\t\tif (!gamePath.empty())
-\t\t{
-\t\t\tVMBootParameters params;''', '''\t\tstd::string gamePath = filePath.str();
-\t\tif (!gamePath.empty() && gamePath.rfind("disc:", 0) != 0)
-\t\t{
-\t\t\tGameList::Entry ps1_entry;
-\t\t\tif (GameList::PopulateEntryFromPath(gamePath, &ps1_entry) &&
-\t\t\t\tps1_entry.type == GameList::EntryType::PS1Disc)
-\t\t\t{
-\t\t\t\t// RetroArch UWP hosts the SwanStation Libretro core on Xbox One.
-\t\t\t\tconst std::string command = "retroarch -L cores\\\\swanstation_libretro.dll \\"" + gamePath + "\\"";
-\t\t\t\twinrt::hstring target = L"retroarch:?cmd=" +
-\t\t\t\t\twinrt::Windows::Foundation::Uri::EscapeComponent(winrt::to_hstring(command));
-\t\t\t\tif (!m_launchOnExit.empty())
-\t\t\t\t\ttarget = target + L"&launchOnExit=" +
-\t\t\t\t\t\twinrt::Windows::Foundation::Uri::EscapeComponent(m_launchOnExit);
-\t\t\t\tVMBootParameters fallback;
-\t\t\t\tfallback.filename = gamePath;
-\t\t\t\tfallback.source_type = CDVD_SourceType::Iso;
-\t\t\t\ttry
-\t\t\t\t{
-\t\t\t\t\tauto launch = Windows::System::Launcher::LaunchUriAsync(
-\t\t\t\t\t\tWindows::Foundation::Uri(target));
-\t\t\t\t\tlaunch.Completed([this, fallback = std::move(fallback)](auto&& operation, auto&&) mutable {
-\t\t\t\t\t\ttry
-\t\t\t\t\t\t{
-\t\t\t\t\t\t\tif (operation.GetResults())
-\t\t\t\t\t\t\t{
-\t\t\t\t\t\t\t\tCoreApplication::Exit();
-\t\t\t\t\t\t\t\treturn;
-\t\t\t\t\t\t\t}
-\t\t\t\t\t\t}
-\t\t\t\t\t\tcatch (...) {}
-\t\t\t\t\t\tHost::ReportErrorAsync(TRANSLATE_SV("UWPHost", "SwanStation handoff failed"),
-\t\t\t\t\t\t\t"Install RetroArch UWP and its SwanStation core, then try this PS1 image again.");
-\t\t\t\t\t\tif (g_emu_thread)
-\t\t\t\t\t\t\tBootGame(std::move(fallback));
-\t\t\t\t\t\telse
-\t\t\t\t\t\t\tm_autoboot = std::move(fallback);
-\t\t\t\t\t});
-\t\t\t\t\treturn;
-\t\t\t\t}
-\t\t\t\tcatch (...)
-\t\t\t\t{
-\t\t\t\t\tHost::ReportErrorAsync(TRANSLATE_SV("UWPHost", "SwanStation handoff failed"),
-\t\t\t\t\t\t"Install RetroArch UWP and its SwanStation core, then try this PS1 image again.");
-\t\t\t\t}
-\t\t\t}
-\t\t\tVMBootParameters params;''')
+
+        old = "\t\tstd::string gamePath = filePath.str();\n\t\tif (!gamePath.empty())\n\t\t{\n\t\t\tVMBootParameters params;"
+        new = "\t\tstd::string gamePath = filePath.str();\n\t\tif (!gamePath.empty() && gamePath.rfind(\"disc:\", 0) != 0)\n\t\t{\n\t\t\tGameList::Entry ps1_entry;\n\t\t\tif (GameList::PopulateEntryFromPath(gamePath, &ps1_entry) &&\n\t\t\t\tps1_entry.type == GameList::EntryType::PS1Disc)\n\t\t\t{\n\t\t\t\t// RetroArch UWP hosts the SwanStation Libretro core on Xbox One.\n\t\t\t\tconst std::string command = \"retroarch -L cores\\\\swanstation_libretro.dll \\\"\" + gamePath + \"\\\"\";\n\t\t\t\twinrt::hstring target = L\"retroarch:?cmd=\" +\n\t\t\t\t\twinrt::Windows::Foundation::Uri::EscapeComponent(winrt::to_hstring(command));\n\t\t\t\tif (!m_launchOnExit.empty())\n\t\t\t\t\ttarget = target + L\"&launchOnExit=\" +\n\t\t\t\t\t\twinrt::Windows::Foundation::Uri::EscapeComponent(m_launchOnExit);\n\t\t\t\tVMBootParameters fallback;\n\t\t\t\tfallback.filename = gamePath;\n\t\t\t\tfallback.source_type = CDVD_SourceType::Iso;\n\t\t\t\ttry\n\t\t\t\t{\n\t\t\t\t\tauto launch = Windows::System::Launcher::LaunchUriAsync(\n\t\t\t\t\t\tWindows::Foundation::Uri(target));\n\t\t\t\t\tlaunch.Completed([this, fallback = std::move(fallback)](auto&& operation, auto&&) mutable {\n\t\t\t\t\t\ttry\n\t\t\t\t\t\t{\n\t\t\t\t\t\t\tif (operation.GetResults())\n\t\t\t\t\t\t\t{\n\t\t\t\t\t\t\t\tCoreApplication::Exit();\n\t\t\t\t\t\t\t\treturn;\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t}\n\t\t\t\t\t\tcatch (...) {}\n\t\t\t\t\t\tHost::ReportErrorAsync(TRANSLATE_SV(\"UWPHost\", \"SwanStation handoff failed\"),\n\t\t\t\t\t\t\t\"Install RetroArch UWP and its SwanStation core, then try this PS1 image again.\");\n\t\t\t\t\t\tif (g_emu_thread)\n\t\t\t\t\t\t\tBootGame(std::move(fallback));\n\t\t\t\t\t\telse\n\t\t\t\t\t\t\tm_autoboot = std::move(fallback);\n\t\t\t\t\t});\n\t\t\t\t\treturn;\n\t\t\t\t}\n\t\t\t\tcatch (...)\n\t\t\t\t{\n\t\t\t\t\tHost::ReportErrorAsync(TRANSLATE_SV(\"UWPHost\", \"SwanStation handoff failed\"),\n\t\t\t\t\t\t\"Install RetroArch UWP and its SwanStation core, then try this PS1 image again.\");\n\t\t\t\t}\n\t\t\t}\n\t\t\tVMBootParameters params;"
+        change(old, new)
         p.write_bytes(data)
         PYTHON
         git diff --check
