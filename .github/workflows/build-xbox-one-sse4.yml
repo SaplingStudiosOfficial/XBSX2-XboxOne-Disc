@@ -1,4 +1,4 @@
-name: Build CrowPS2 1.0.12.0 EE Cycle Cost
+name: Build CrowPS2 1.0.13.0 Jaguar Native Codegen
 on:
   workflow_dispatch:
     inputs:
@@ -1449,8 +1449,7 @@ jobs:
                 raise RuntimeError(f'{file}: expected one match, found {data.count(a)}: {old[:100]!r}')
             p.write_bytes(data.replace(a,b))
 
-        # Keep SSE4.1 and the existing precise floating-point model. /favor changes tuning,
-        # not the instruction-set target. This is AMD64-generic, not a Jaguar-specific JIT.
+        # Preserve a generic control build, and let the Jaguar build use only Family 16h features.
         tune = os.environ.get('CPU_TUNING', 'AMD64')
         assert tune in ('AMD64', 'blend')
         change('common/vsprops/CodeGen_Release.props',
@@ -2544,7 +2543,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.12.0"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.13.0"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -6013,8 +6012,10 @@ jobs:
         # and the original MSVC/STL configuration across the hybrid libraries.
         change(project, '<PrecompiledHeader>Use</PrecompiledHeader>', '<ExceptionHandling>Sync</ExceptionHandling>\n      <PrecompiledHeader>Use</PrecompiledHeader>')
         props='common/vsprops/common.props'
-        flags='/clang:-march=nehalem /clang:-mno-avx /clang:-mno-avx2 /clang:-mno-fma /clang:-mno-bmi /clang:-mno-bmi2'
-        if mode=='clang-jaguar': flags+=' /clang:-mtune=btver2'
+        if mode=='clang-jaguar':
+            flags='/clang:-march=btver2'
+        else:
+            flags='/clang:-march=nehalem /clang:-mno-avx /clang:-mno-avx2 /clang:-mno-fma /clang:-mno-bmi /clang:-mno-bmi2'
         change(props, '''<AdditionalOptions Condition="'$(Platform)'=='x64' And $(Configuration.Contains(Clang)) And !$(Configuration.Contains(AVX2))"> -march=nehalem %(AdditionalOptions)</AdditionalOptions>''', '''<AdditionalOptions Condition="'$(Platform)'=='x64' And '$(PlatformToolset)'=='ClangCL' And !$(Configuration.Contains(AVX2))"> '''+flags+''' %(AdditionalOptions)</AdditionalOptions>''')
         change(props, '''<AdditionalOptions Condition="!$(Configuration.Contains(Clang))">%(AdditionalOptions) /Zc:externConstexpr /Zc:__cplusplus /Zo /utf-8</AdditionalOptions>''', '''<AdditionalOptions Condition="'$(PlatformToolset)'!='ClangCL'">%(AdditionalOptions) /Zc:externConstexpr /Zc:__cplusplus /Zo /utf-8</AdditionalOptions>''')
         # No LLVM bitcode or MSVC /GL objects in the hybrid build. Use native COFF objects.
@@ -6024,13 +6025,17 @@ jobs:
         change(release, '''And !$(Configuration.Contains(Clang))">/favor:''', '''And '$(PlatformToolset)'!='ClangCL'">/favor:''')
         # Verify the actual compiler and ISA in the real core translation units, not just the preflight.
         guard=Path('pcsx2/CrowJaguarBuildGuard.h')
-        guard.write_text('#pragma once\n#if !defined(__clang__) || !defined(_M_X64) || !defined(__SSE4_1__) || !defined(__SSE4_2__) || defined(__AVX__) || defined(__AVX2__) || defined(__FMA__) || defined(__BMI__) || defined(__BMI2__)\n#error CrowPS2 core requires clang-cl x64 SSE4 without AVX/FMA/BMI\n#endif\n#if defined(__cplusplus) && (!defined(__cpp_exceptions) || !defined(_CPPUNWIND))\n#error CrowPS2 Clang C++ core requires /EHsc for C++/WinRT\n#endif\n',encoding='ascii')
+        if mode=='clang-jaguar':
+            isa_guard='#if !defined(__AVX__) || !defined(__F16C__) || !defined(__BMI__) || defined(__AVX2__) || defined(__FMA__) || defined(__BMI2__)\n#error CrowPS2 Jaguar core must use Family 16h features and avoid AVX2/FMA3/BMI2\n#endif\n'
+        else:
+            isa_guard='#if defined(__AVX__) || defined(__AVX2__) || defined(__FMA__) || defined(__BMI__) || defined(__BMI2__)\n#error CrowPS2 generic control must remain at the SSE4 baseline\n#endif\n'
+        guard.write_text('#pragma once\n#if !defined(__clang__) || !defined(_M_X64) || !defined(__SSE4_1__) || !defined(__SSE4_2__)\n#error CrowPS2 core requires clang-cl x64 SSE4\n#endif\n'+isa_guard+'#if defined(__cplusplus) && (!defined(__cpp_exceptions) || !defined(_CPPUNWIND))\n#error CrowPS2 Clang C++ core requires /EHsc for C++/WinRT\n#endif\n',encoding='ascii')
         change(project, '<ForcedIncludeFiles>PrecompiledHeader.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>', '<ForcedIncludeFiles>$(ProjectDir)CrowJaguarBuildGuard.h;PrecompiledHeader.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>')
         print('Hybrid core flags:',flags)
         print('All other projects retain MSVC Release. LTO disabled for this experimental build.')
         PYTHON
         git diff --check
-    - name: Verify Clang compiler, SSE4 baseline and C++ exception handling
+    - name: Verify Jaguar instruction target and C++ exception handling
       if: inputs.compiler != 'msvc'
       shell: powershell
       env:
@@ -6051,8 +6056,11 @@ jobs:
         "clang=$clang`nllvm=$llvm`nvs=$vs" | Set-Content (Join-Path $diag 'toolchain.txt')
         & $clang --version
         if ($LASTEXITCODE -ne 0) { throw 'clang-cl version check failed.' }
-        $flags = @('/clang:-march=nehalem','/clang:-mno-avx','/clang:-mno-avx2','/clang:-mno-fma','/clang:-mno-bmi','/clang:-mno-bmi2')
-        if ($env:CROW_COMPILER -eq 'clang-jaguar') { $flags += '/clang:-mtune=btver2' }
+        if ($env:CROW_COMPILER -eq 'clang-jaguar') {
+            $flags = @('/clang:-march=btver2')
+        } else {
+            $flags = @('/clang:-march=nehalem','/clang:-mno-avx','/clang:-mno-avx2','/clang:-mno-fma','/clang:-mno-bmi','/clang:-mno-bmi2')
+        }
         $probe = Join-Path $env:RUNNER_TEMP 'crow65-isa.cpp'
         $obj = Join-Path $env:RUNNER_TEMP 'crow65-isa.obj'
         @'
@@ -6064,7 +6072,7 @@ jobs:
         '@ | Set-Content -Encoding ascii $probe
         & $clang '--target=x86_64-pc-windows-msvc' /nologo /c /O2 /EHsc /std:c++20 /D_HAS_EXCEPTIONS=0 /clang:-Werror=unused-command-line-argument @flags "/I$env:GITHUB_WORKSPACE\pcsx2" "/Fo$obj" $probe
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $obj)) { throw 'Jaguar/SSE4/C++ exception compile probe failed.' }
-        Write-Host 'Clang compiler, x64 SSE4/non-AVX and C++ throw/catch probe passed.'
+        Write-Host "Clang compiler, $env:CROW_COMPILER ISA guard and C++ throw/catch probe passed."
     - name: Cache UWP dependencies
       uses: actions/cache@v4
       with:
@@ -6150,11 +6158,11 @@ jobs:
           bin/pcsx2-uwp*.exe
           bin/pcsx2-uwp*.pdb
         if-no-files-found: warn
-    - name: Verify and collect the 1.0.12.0 x64 install files
+    - name: Verify and collect the 1.0.13.0 x64 install files
       shell: powershell
       run: |
         $ErrorActionPreference = 'Stop'
-        $version = '1.0.12.0'
+        $version = '1.0.13.0'
         $bundleName = "pcsx2-uwp_${version}_x64"
         $bundles = @(Get-ChildItem SSE4-AppPackages -Recurse -File | Where-Object {
             $_.BaseName -eq $bundleName -and $_.Extension -in '.msixbundle', '.appxbundle'
@@ -6177,15 +6185,15 @@ jobs:
         } finally {
             $archive.Dispose()
         }
-        $kit = 'CrowPS2-Install-1.0.12.0'
+        $kit = 'CrowPS2-Install-1.0.13.0'
         $dep = Join-Path $bundle.DirectoryName 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx'
         New-Item -ItemType Directory -Force (Join-Path $kit 'Dependencies/x64') | Out-Null
         Copy-Item $bundle.FullName (Join-Path $kit $bundle.Name)
         Copy-Item 'SSE4-AppPackages/CrowPS2-V610-LocalTest.cer' (Join-Path $kit "$bundleName.cer")
         Copy-Item $dep (Join-Path $kit 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx')
-    - name: Upload 1.0.12.0 x64 install files
+    - name: Upload 1.0.13.0 x64 install files
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-1.0.12.0-x64-install-${{ github.run_id }}
-        path: CrowPS2-Install-1.0.12.0/
+        name: CrowPS2-1.0.13.0-x64-install-${{ github.run_id }}
+        path: CrowPS2-Install-1.0.13.0/
         if-no-files-found: error
