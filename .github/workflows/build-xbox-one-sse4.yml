@@ -1,4 +1,4 @@
-name: Build CrowPS2 1.0.14.0 EE Block Profile
+name: Build CrowPS2 1.0.15.0 EE delay-slot flag reuse
 on:
   workflow_dispatch:
     inputs:
@@ -58,21 +58,26 @@ on:
         type: choice
         options: ["on", "off"]
         default: "on"
+      ee_compare_addiu_delay:
+        description: 'Reuse SLTU flags through an independent ADDIU branch delay slot'
+        type: choice
+        options: ["on", "off"]
+        default: "on"
       vu_status:
         description: 'Compact VU0 status flag conversions, or use the previous path as the control'
         type: choice
         options: [lookup, stock]
         default: lookup
       ee_hotspots:
-        description: 'Sample EE resume addresses, block entries, guest words, and generated x64'
+        description: 'Diagnostic counters and block dumps; adds per-entry work, so leave off for speed testing'
         type: choice
         options: ["on", "off"]
-        default: "on"
+        default: "off"
       ee_profile:
-        description: 'Sample EE subsystem timings in log (diagnostic only; off for benchmarks)'
+        description: 'Sample EE subsystem timings in log (diagnostic overhead; off for speed tests)'
         type: choice
         options: ["off", sample]
-        default: sample
+        default: "off"
       cpu_pipeline:
         description: 'CPU graphics pipeline: GIF batching and VIF cache (stock for comparison)'
         type: choice
@@ -2543,7 +2548,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.14.0"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.15.0"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -5517,6 +5522,8 @@ jobs:
         	u8* code_end = nullptr;
         	u32 branch_pc = 0;
         	u32 result_gpr = 0;
+        		u8* delay_slot_code_end = nullptr;
+        		bool delay_slot_preserves_flags = false;
         };
         extern CrowEEUnsignedCompare g_crow_ee_unsigned_compare;"""),
         ])
@@ -5686,6 +5693,61 @@ jobs:
         					xMOVDQU(xmm0, ptr128[PSM(lpc + offset)]);"""
             )])
         PYTHON
+    - name: Preserve SLTU flags through ADDIU delay slots
+      if: inputs.ee_compare_branch == 'on' && inputs.ee_compare_addiu_delay == 'on'
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+
+        def edit(file, transform):
+            path = Path(file)
+            raw = path.read_bytes()
+            eol = b"\r\n" if b"\r\n" in raw else b"\n"
+            source = raw.decode().replace("\r\n", "\n")
+            updated = transform(source)
+            assert updated != source, (file, "no patch applied")
+            path.write_bytes(updated.encode().replace(b"\n", eol))
+
+        def arithmetic(source):
+            start = source.index("static void recADDI_(int info)")
+            end = source.index("EERECOMPILE_CODEX(eeRecompileCodeRC1, ADDI", start)
+            body = source[start:end]
+            old = "xADD(xRegister32(EEREC_T), _Imm_);"
+            assert body.count(old) == 1, body.count(old)
+            body = body.replace(old, """if (g_recompilingDelaySlot && _Opcode_ == 9)
+        			xLEA(xRegister32(EEREC_T), ptr[xAddressReg(xRegister64(EEREC_T)) + static_cast<sptr>(_Imm_)]);
+        		else
+        			xADD(xRegister32(EEREC_T), _Imm_);""")
+            marker = "xMOVSX(xRegister64(EEREC_T), xRegister32(EEREC_T));"
+            assert body.count(marker) == 1
+            body = body.replace(marker, marker + """
+        	if (g_recompilingDelaySlot && _Opcode_ == 9 && g_crow_ee_unsigned_compare.result_gpr)
+        	{
+        		g_crow_ee_unsigned_compare.delay_slot_code_end = xGetPtr();
+        		g_crow_ee_unsigned_compare.delay_slot_preserves_flags = true;
+        	}""")
+            return source[:start] + body + source[end:]
+
+        edit("pcsx2/x86/ix86-32/iR5900AritImm.cpp", arithmetic)
+
+        def branch(source):
+            old = """	if (!swapped || !result || compare.result_gpr != result ||
+        		compare.branch_pc != branch_pc || compare.code_end != xGetPtr() ||
+        		(g_cpuHasConstReg & ~g_cpuFlushedConstReg))"""
+            new = """	const bool empty_delay = compare.code_end == xGetPtr();
+        	const bool safe_addiu_delay = compare.delay_slot_preserves_flags &&
+        		compare.delay_slot_code_end == xGetPtr();
+        	if (!swapped || !result || compare.result_gpr != result ||
+        		compare.branch_pc != branch_pc || (!empty_delay && !safe_addiu_delay) ||
+        		(g_cpuHasConstReg & ~g_cpuFlushedConstReg))"""
+            assert source.count(old) == 1
+            return source.replace(old,new)
+
+        edit("pcsx2/x86/ix86-32/iR5900Branch.cpp", branch)
+        print("CrowPS2: enabled flag-preserving ADDIU delay-slot path")
+        PYTHON
+        git diff --check
     - name: Add exclusive EE event measurements and tracked block counts
       shell: bash
       env:
@@ -6158,11 +6220,11 @@ jobs:
           bin/pcsx2-uwp*.exe
           bin/pcsx2-uwp*.pdb
         if-no-files-found: warn
-    - name: Verify and collect the 1.0.14.0 x64 install files
+    - name: Verify and collect the 1.0.15.0 x64 install files
       shell: powershell
       run: |
         $ErrorActionPreference = 'Stop'
-        $version = '1.0.14.0'
+        $version = '1.0.15.0'
         $bundleName = "pcsx2-uwp_${version}_x64"
         $bundles = @(Get-ChildItem SSE4-AppPackages -Recurse -File | Where-Object {
             $_.BaseName -eq $bundleName -and $_.Extension -in '.msixbundle', '.appxbundle'
@@ -6185,15 +6247,15 @@ jobs:
         } finally {
             $archive.Dispose()
         }
-        $kit = 'CrowPS2-Install-1.0.14.0'
+        $kit = 'CrowPS2-Install-1.0.15.0'
         $dep = Join-Path $bundle.DirectoryName 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx'
         New-Item -ItemType Directory -Force (Join-Path $kit 'Dependencies/x64') | Out-Null
         Copy-Item $bundle.FullName (Join-Path $kit $bundle.Name)
         Copy-Item 'SSE4-AppPackages/CrowPS2-V610-LocalTest.cer' (Join-Path $kit "$bundleName.cer")
         Copy-Item $dep (Join-Path $kit 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx')
-    - name: Upload 1.0.14.0 x64 install files
+    - name: Upload 1.0.15.0 x64 install files
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-1.0.14.0-x64-install-${{ github.run_id }}
-        path: CrowPS2-Install-1.0.14.0/
+        name: CrowPS2-1.0.15.0-x64-install-${{ github.run_id }}
+        path: CrowPS2-Install-1.0.15.0/
         if-no-files-found: error
