@@ -1429,6 +1429,72 @@ jobs:
         git diff --check
         git diff --stat
         git diff -- pcsx2/CDVD/CDVDdiscThread.cpp pcsx2/CDVD/CDVDdiscReader.cpp
+    - name: Raise Xbox raw-disc transfer size with adaptive fallback
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+
+        path = Path('pcsx2/CDVD/Windows/IOCtlSrcXbox.inl')
+        data = path.read_bytes()
+        newline = b'\r\n' if b'\r\n' in data else b'\n'
+
+        include = b'#include <algorithm>'
+        assert data.count(include) == 1, f'algorithm include anchor: {data.count(include)}'
+        data = data.replace(include, include + newline + b'#include <atomic>', 1)
+
+        old_limit = b'constexpr u32 XBOX_MAX_DATA = 64 * 1024;                        // one command moves at most this much'
+        new_limit = b'constexpr u32 XBOX_MAX_DATA = 256 * 1024;                       // larger raw-disc requests, backed off if rejected'
+        assert data.count(old_limit) == 1, f'Xbox raw transfer limit anchor: {data.count(old_limit)}'
+        data = data.replace(old_limit, new_limit, 1)
+
+        start = b'bool IOCtlSrc::ReadSectors2352(u32 sector, u32 count, u8* buffer) const\n{'.replace(b'\n', newline)
+        end = b'\nbool IOCtlSrc::ReadDVDInfo()'.replace(b'\n', newline)
+        assert data.count(start) == 1, f'raw-sector reader start anchor: {data.count(start)}'
+        begin = data.index(start)
+        finish = data.find(end, begin)
+        assert finish >= 0, 'raw-sector reader end anchor missing'
+        method = r'''bool IOCtlSrc::ReadSectors2352(u32 sector, u32 count, u8* buffer) const
+        {
+        	std::lock_guard<std::mutex> guard(m_lock);
+        	if (!m_xbox)
+        		return false;
+
+        	// 111 raw sectors fit in the 256 KiB SCSI buffer and in the READ CD count field.
+        	// If this Xbox/drive rejects the larger command, reduce the size and retry the same LBA.
+        	// The first LBA calibrates a persistent cap; later track-boundary failures only back off locally.
+        	constexpr u32 max_sectors_per_command = XBOX_MAX_DATA / 2352;
+        	static std::atomic<u32> device_read_limit{max_sectors_per_command};
+        	u32 adaptive_limit = std::min(max_sectors_per_command, device_read_limit.load(std::memory_order_relaxed));
+        	for (u32 done = 0; done < count;)
+        	{
+        		const u32 n = std::min(count - done, adaptive_limit);
+        		if (XboxReadRaw(XBOX_DRIVE, sector + done, n, buffer + 2352 * done))
+        		{
+        			done += n;
+        			continue;
+        		}
+        		if (n > 1)
+        		{
+        			adaptive_limit = std::max(1u, n / 2);
+        			if (sector + done == 0)
+        			{
+        				device_read_limit.store(adaptive_limit, std::memory_order_relaxed);
+        				Console.Warning(fmt::format("CDVD: raw read request reduced to {} sectors for this drive", adaptive_limit));
+        			}
+        			continue;
+        		}
+        		Console.Error(fmt::format(" * CDVD: reading raw sector {} failed", sector + done));
+        		return false;
+        	}
+        	return true;
+        }'''.encode('utf-8').replace(b'\n', newline)
+        data = data[:begin] + method + data[finish:]
+        path.write_bytes(data)
+        print('Xbox raw reads attempt 111 sectors and retain a safe per-drive fallback limit.')
+        PYTHON
+        git diff --check
+        git diff -- pcsx2/CDVD/Windows/IOCtlSrcXbox.inl
     - name: Apply V5 CPU, graphics and disc performance changes
       shell: bash
       env:
@@ -6338,9 +6404,9 @@ jobs:
                             return;
                         }
                         s_runtime.source_image.resize(static_cast<size_t>(bytes));
-                        // IOCtlSrcXbox batches at most 27 raw sectors (63.5 KiB) per SCSI command.
-                        // Match that limit to minimize drive round-trips during the initial RAM read.
-                        constexpr u32 sectors_per_read = 27;
+                        // Fill the expanded 256 KiB raw-read request; the Xbox reader backs off if rejected.
+                        constexpr u32 sectors_per_read = 111;
+                        const auto disc_read_started = std::chrono::steady_clock::now();
                         for (u32 sector = 0; sector < drive->GetSectorCount();)
                         {
                             if (!s_runtime.running.load(std::memory_order_acquire))
@@ -6357,6 +6423,11 @@ jobs:
                             sector += count;
                             SetLoading("Reading PS1 disc into memory", static_cast<int>(sector * 70ull / drive->GetSectorCount()));
                         }
+                        const u64 read_elapsed_ms = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - disc_read_started).count());
+                        const double read_mib_per_second = static_cast<double>(bytes) * 1000.0 /
+                            (1024.0 * 1024.0 * static_cast<double>(std::max<u64>(read_elapsed_ms, 1)));
+                        Console.WriteLn("CrowPS2 PS1: read %u sectors (%.2f MiB/s)", drive->GetSectorCount(), read_mib_per_second);
                         if (!s_runtime.running.load(std::memory_order_acquire))
                         {
                             SetLoading("", -1);
