@@ -1,4 +1,4 @@
-name: Build CrowPS2 1.0.13.6 PCSX-ReARMed (fix Windows cdriso headers; based on 1.0.13.5)
+name: Build CrowPS2 1.0.13.6 PCSX-ReARMed
 on:
   workflow_dispatch:
     inputs:
@@ -15,14 +15,14 @@ on:
           - blend
         default: AMD64
       code_layout:
-        description: 'Compiler optimization preference: speed (baseline) or size (instruction-cache experiment)'
+        description: 'Compiler optimization: speed or size (instruction-cache experiment)'
         type: choice
         options:
           - speed
           - size
         default: speed
       gta_draw_buffering:
-        description: 'Experimental GTA San Andreas draw buffering (may cause visual glitches; compare separately)'
+        description: 'GTA San Andreas draw buffering experiment; may cause visual glitches'
         type: choice
         options:
           - "off"
@@ -79,7 +79,7 @@ on:
         options: [batched, stock]
         default: batched
       gs_cpu:
-        description: 'GS CPU optimization: packed fixed-point vertex trace and in-place transfer tracking; stock is the control'
+        description: 'GS CPU optimizations; stock is the comparison control'
         type: choice
         options: [packed, stock]
         default: packed
@@ -94,7 +94,7 @@ on:
         options: [exact, '256', '512', '1024', '1536']
         default: '512'
       ee_jit:
-        description: 'ee-fast adds jump writeback elision and compact SLTI/SLTIU to V6.13; delay-link = V6.13 control'
+        description: 'EE JIT variant; ee-fast adds V6.13 link and immediate optimizations'
         type: choice
         options: [ee-fast, delay-link, link-logic, link, cache-logic, cache, memory-logic, memory, compact-logic, repaired, compact-imm, stock]
         default: ee-fast
@@ -1437,64 +1437,52 @@ jobs:
 
         path = Path('pcsx2/CDVD/Windows/IOCtlSrcXbox.inl')
         data = path.read_bytes()
-        newline = b'\r\n' if b'\r\n' in data else b'\n'
-
-        include = b'#include <algorithm>'
-        assert data.count(include) == 1, f'algorithm include anchor: {data.count(include)}'
-        data = data.replace(include, include + newline + b'#include <atomic>', 1)
-
-        old_limit = b'constexpr u32 XBOX_MAX_DATA = 64 * 1024;                        // one command moves at most this much'
-        new_limit = b'constexpr u32 XBOX_MAX_DATA = 256 * 1024;                       // larger raw-disc requests, backed off if rejected'
-        assert data.count(old_limit) == 1, f'Xbox raw transfer limit anchor: {data.count(old_limit)}'
-        data = data.replace(old_limit, new_limit, 1)
-
-        start = b'bool IOCtlSrc::ReadSectors2352(u32 sector, u32 count, u8* buffer) const\n{'.replace(b'\n', newline)
-        end = b'\nbool IOCtlSrc::ReadDVDInfo()'.replace(b'\n', newline)
-        assert data.count(start) == 1, f'raw-sector reader start anchor: {data.count(start)}'
+        nl = b'\r\n' if b'\r\n' in data else b'\n'
+        inc = b'#include <algorithm>'
+        assert data.count(inc) == 1
+        data = data.replace(inc, inc + nl + b'#include <atomic>', 1)
+        old = b'constexpr u32 XBOX_MAX_DATA = 64 * 1024;                        // one command moves at most this much'
+        new = b'constexpr u32 XBOX_MAX_DATA = 256 * 1024;                       // larger requests with adaptive fallback'
+        assert data.count(old) == 1
+        data = data.replace(old, new, 1)
+        start = b'bool IOCtlSrc::ReadSectors2352(u32 sector, u32 count, u8* buffer) const\n{'.replace(b'\n', nl)
+        end = b'\nbool IOCtlSrc::ReadDVDInfo()'.replace(b'\n', nl)
+        assert data.count(start) == 1
         begin = data.index(start)
-        finish = data.find(end, begin)
-        assert finish >= 0, 'raw-sector reader end anchor missing'
+        finish = data.index(end, begin)
         method = r'''bool IOCtlSrc::ReadSectors2352(u32 sector, u32 count, u8* buffer) const
         {
         	std::lock_guard<std::mutex> guard(m_lock);
         	if (!m_xbox)
         		return false;
-
-        	// 111 raw sectors fit in the 256 KiB SCSI buffer and in the READ CD count field.
-        	// If this Xbox/drive rejects the larger command, reduce the size and retry the same LBA.
-        	// The first LBA calibrates a persistent cap; later track-boundary failures only back off locally.
-        	constexpr u32 max_sectors_per_command = XBOX_MAX_DATA / 2352;
-        	static std::atomic<u32> device_read_limit{max_sectors_per_command};
-        	u32 adaptive_limit = std::min(max_sectors_per_command, device_read_limit.load(std::memory_order_relaxed));
+        	constexpr u32 max_sectors = XBOX_MAX_DATA / 2352;
+        	static std::atomic<u32> device_limit{max_sectors};
+        	u32 limit = std::min(max_sectors, device_limit.load(std::memory_order_relaxed));
         	for (u32 done = 0; done < count;)
         	{
-        		const u32 n = std::min(count - done, adaptive_limit);
+        		const u32 n = std::min(count - done, limit);
         		if (XboxReadRaw(XBOX_DRIVE, sector + done, n, buffer + 2352 * done))
         		{
         			done += n;
         			continue;
         		}
-        		if (n > 1)
+        		if (n == 1)
         		{
-        			adaptive_limit = std::max(1u, n / 2);
-        			if (sector + done == 0)
-        			{
-        				device_read_limit.store(adaptive_limit, std::memory_order_relaxed);
-        				Console.Warning(fmt::format("CDVD: raw read request reduced to {} sectors for this drive", adaptive_limit));
-        			}
-        			continue;
+        			Console.Error(fmt::format(" * CDVD: reading raw sector {} failed", sector + done));
+        			return false;
         		}
-        		Console.Error(fmt::format(" * CDVD: reading raw sector {} failed", sector + done));
-        		return false;
+        		limit = std::max(1u, n / 2);
+        		if (sector + done == 0)
+        		{
+        			device_limit.store(limit, std::memory_order_relaxed);
+        			Console.Warning(fmt::format("CDVD: raw read request reduced to {} sectors for this drive", limit));
+        		}
         	}
         	return true;
-        }'''.encode('utf-8').replace(b'\n', newline)
-        data = data[:begin] + method + data[finish:]
-        path.write_bytes(data)
-        print('Xbox raw reads attempt 111 sectors and retain a safe per-drive fallback limit.')
+        }'''.encode().replace(b'\n', nl)
+        path.write_bytes(data[:begin] + method + data[finish:])
         PYTHON
         git diff --check
-        git diff -- pcsx2/CDVD/Windows/IOCtlSrcXbox.inl
     - name: Apply V5 CPU, graphics and disc performance changes
       shell: bash
       env:
