@@ -6263,14 +6263,15 @@ jobs:
         project.write_text(data, encoding='utf-8')
         host = Path('pcsx2-uwp/src/UWPHost.cpp')
         data = host.read_bytes()
-        anchor = b'\tsetFullscreen(fullscreen);\n\n\tauto hardcore_disable_callback'
-        replacement = b'\tsetFullscreen(fullscreen);\n\n\tconst auto ext = Path::GetExtension(boot_params.filename);\n\tif (StringUtil::EndsWithNoCase(ext, "cue") || StringUtil::EndsWithNoCase(ext, "bin") || StringUtil::EndsWithNoCase(ext, "pbp") || StringUtil::EndsWithNoCase(ext, "chd"))\n\t{\n\t\tif (!PsxRearmedHost::Start(boot_params.filename, {})) Host::ReportErrorAsync("PS1 startup failed", "PCSX-ReARMed could not start this image.");\n\t\treturn;\n\t}\n\n\tauto hardcore_disable_callback'
+        newline = b'\r\n' if b'\r\n' in data else b'\n'
+        anchor = b'\tsetFullscreen(fullscreen);\n\n\tauto hardcore_disable_callback'.replace(b'\n', newline)
+        replacement = b'\tsetFullscreen(fullscreen);\n\n\tconst auto ext = Path::GetExtension(boot_params.filename);\n\tif (StringUtil::EndsWithNoCase(ext, "cue") || StringUtil::EndsWithNoCase(ext, "bin") || StringUtil::EndsWithNoCase(ext, "pbp") || StringUtil::EndsWithNoCase(ext, "chd"))\n\t{\n\t\tif (!PsxRearmedHost::Start(boot_params.filename, {})) Host::ReportErrorAsync("PS1 startup failed", "PCSX-ReARMed could not start this image.");\n\t\treturn;\n\t}\n\n\tauto hardcore_disable_callback'.replace(b'\n', newline)
         assert data.count(anchor) == 1, f'PS1 image route anchor count: {data.count(anchor)}'
         data = data.replace(anchor, replacement)
         if b'#include "PsxRearmedHost.h"' not in data:
             anchor = b'#include "UWPUtils.h"'
             assert data.count(anchor) == 1
-            data = data.replace(anchor, anchor + b'\n#include "PsxRearmedHost.h"')
+            data = data.replace(anchor, anchor + newline + b'#include "PsxRearmedHost.h"')
         host.write_bytes(data)
         PYTHON
         git diff --check
