@@ -6275,6 +6275,140 @@ jobs:
             'r->system_dir = Host::GetBaseStringSettingValue("Folders", "Bios", UWP::GetLocalFolder() + "\\\\bios");',
             'const std::string default_system_dir = UWP::GetLocalFolder() + "\\\\bios";\nr->system_dir = Host::GetBaseStringSettingValue("Folders", "Bios", default_system_dir.c_str());',
             'default BIOS directory')
+        start_marker = '\tbool StartDisc()\n\t{'
+        end_marker = '\n\tvoid Stop()'
+        if source_text.count(start_marker) != 1:
+            raise RuntimeError('PS1 disc startup function anchor is not unique')
+        disc_start = source_text.index(start_marker)
+        disc_end = source_text.find(end_marker, disc_start)
+        if disc_end < 0:
+            raise RuntimeError('PS1 disc startup function end was not found')
+        new_start_disc = r'''bool StartDisc()
+        {
+            std::lock_guard lock(s_runtime_mutex);
+            if (s_runtime.running.load(std::memory_order_acquire)) return false;
+            if (s_runtime.thread.joinable()) s_runtime.thread.join();
+            if (s_runtime.module) { FreeLibrary(s_runtime.module); s_runtime.module = nullptr; }
+            s_runtime.source_image.clear();
+            s_runtime.source_tracks.clear();
+            s_runtime.running.store(true, std::memory_order_release);
+            try
+            {
+                s_runtime.thread = std::thread([]()
+                {
+                    const auto fail = [](const char* message)
+                    {
+                        SetLoading(message, -1);
+                        Host::ReportErrorAsync("PS1 disc startup failed", message);
+                        s_runtime.source_image.clear();
+                        s_runtime.source_tracks.clear();
+                        s_runtime.running.store(false, std::memory_order_release);
+                    };
+                    try
+                    {
+                        SetLoading("Reading PS1 disc into memory", 0);
+                        Error error;
+                        auto drive = std::make_unique<IOCtlSrc>(std::string());
+                        if (!drive->Reopen(&error) || drive->GetMediaType() >= 0 || !drive->GetSectorCount())
+                        {
+                            fail("Could not open a PlayStation CD in the Xbox drive.");
+                            return;
+                        }
+                        const u64 bytes = static_cast<u64>(drive->GetSectorCount()) * 2352ull;
+                        constexpr u64 memory_headroom = 1536ull * 1024ull * 1024ull;
+                        if (bytes > 900ull * 1024ull * 1024ull || GetAvailablePhysicalMemory() < bytes + memory_headroom)
+                        {
+                            fail("Not enough available memory to cache this disc safely.");
+                            return;
+                        }
+                        s_runtime.source_image.resize(static_cast<size_t>(bytes));
+                        constexpr u32 sectors_per_read = 16;
+                        for (u32 sector = 0; sector < drive->GetSectorCount();)
+                        {
+                            if (!s_runtime.running.load(std::memory_order_acquire))
+                            {
+                                SetLoading("", -1);
+                                return;
+                            }
+                            const u32 count = std::min(sectors_per_read, drive->GetSectorCount() - sector);
+                            if (!drive->ReadSectors2352(sector, count, s_runtime.source_image.data() + static_cast<size_t>(sector) * 2352))
+                            {
+                                fail("Disc read failed; remove scratches or retry.");
+                                return;
+                            }
+                            sector += count;
+                            SetLoading("Reading PS1 disc into memory", static_cast<int>(sector * 70ull / drive->GetSectorCount()));
+                        }
+                        if (!s_runtime.running.load(std::memory_order_acquire))
+                        {
+                            SetLoading("", -1);
+                            return;
+                        }
+                        const std::filesystem::path cache_dir = std::filesystem::path(UWP::GetLocalFolder()) / "psx-cache";
+                        std::error_code ec;
+                        std::filesystem::create_directories(cache_dir, ec);
+                        if (ec) { fail("Could not create PS1 cache folder."); return; }
+                        const auto bin_path = cache_dir / "disc.bin";
+                        const auto cue_path = cache_dir / "disc.cue";
+                        {
+                            std::ofstream image(bin_path, std::ios::binary | std::ios::trunc);
+                            if (!image || !image.write(reinterpret_cast<const char*>(s_runtime.source_image.data()),
+                                static_cast<std::streamsize>(s_runtime.source_image.size())))
+                            {
+                                fail("Could not stage the cached disc for PCSX-ReARMed.");
+                                return;
+                            }
+                        }
+                        std::ofstream cue(cue_path, std::ios::trunc);
+                        if (!cue) { fail("Could not create the PS1 cue sheet."); return; }
+                        cue << "FILE \"disc.bin\" BINARY\n";
+                        const auto& toc = drive->ReadTOC();
+                        if (toc.empty())
+                        {
+                            cue << "  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n";
+                        }
+                        else
+                        {
+                            for (const toc_entry& entry : toc)
+                            {
+                                if (!entry.track || entry.lba >= drive->GetSectorCount()) continue;
+                                const u8* sector = s_runtime.source_image.data() + static_cast<size_t>(entry.lba) * 2352;
+                                const bool data_track = (entry.control & 0x04) != 0;
+                                if (!data_track)
+                                    cue << "  TRACK " << (entry.track < 10 ? "0" : "") << static_cast<unsigned>(entry.track) << " AUDIO\n";
+                                else
+                                    cue << "  TRACK " << (entry.track < 10 ? "0" : "") << static_cast<unsigned>(entry.track)
+                                        << ((sector[15] & 3) == 2 ? " MODE2/2352\n" : " MODE1/2352\n");
+                                const u32 lba = entry.lba;
+                                cue << "    INDEX 01 " << (lba / (75 * 60) < 10 ? "0" : "") << lba / (75 * 60) << ":"
+                                    << ((lba / 75) % 60 < 10 ? "0" : "") << (lba / 75) % 60 << ":"
+                                    << (lba % 75 < 10 ? "0" : "") << lba % 75 << "\n";
+                            }
+                        }
+                        cue.close();
+                        if (!s_runtime.running.load(std::memory_order_acquire))
+                        {
+                            SetLoading("", -1);
+                            return;
+                        }
+                        SetLoading("Starting PCSX-ReARMed", 90);
+                        CoreLoop(&s_runtime, cue_path.string());
+                    }
+                    catch (...)
+                    {
+                        fail("Unexpected error while reading or starting the PS1 disc.");
+                    }
+                });
+            }
+            catch (...)
+            {
+                s_runtime.running.store(false, std::memory_order_release);
+                SetLoading("Could not start PS1 disc loading", -1);
+                return false;
+            }
+            return true;
+        }'''
+        source_text = source_text[:disc_start] + new_start_disc + source_text[disc_end:]
         Path('pcsx2-uwp/src/PsxRearmedHost.cpp').write_text(source_text, encoding='utf-8')
         Path('pcsx2-uwp/src/PsxRearmedHost.h').write_bytes(zlib.decompress(header))
         project = Path('pcsx2-uwp/pcsx2-uwp.vcxproj')
@@ -6416,3 +6550,4 @@ jobs:
         name: CrowPS2-1.0.13.6-x64-install-${{ github.run_id }}
         path: CrowPS2-Install-1.0.13.6/
         if-no-files-found: error
+
