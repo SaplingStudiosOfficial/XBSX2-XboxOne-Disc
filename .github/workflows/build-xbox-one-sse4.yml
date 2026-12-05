@@ -1,4 +1,4 @@
-name: Build CrowPS2 1.0.18.0 Naruto EE performance pass
+name: Build CrowPS2 1.0.19.0 Naruto EE performance pass
 on:
   workflow_dispatch:
     inputs:
@@ -1115,10 +1115,10 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     steps:
-    - name: Record fixed Naruto performance profile
+    - name: Record Naruto build settings
       shell: bash
       run: |
-        echo "CrowPS2 1.0.18.0; EE JIT ee-fast; EE event/DMA bundle; packed GS; batched graphics; 1536-cycle IOP slice; diagnostics off" >> "$GITHUB_STEP_SUMMARY"
+        echo "CrowPS2 1.0.19.0; EE JIT ee-fast; EE event/DMA bundle; packed GS; batched graphics; 1536-cycle IOP slice; gameplay reports, adaptive tuning, profiles and overlay metrics off" >> "$GITHUB_STEP_SUMMARY"
     - name: Checkout exact Game Vault source revision
       uses: actions/checkout@v5
       with:
@@ -2541,7 +2541,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.18.0"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.19.0"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -2835,415 +2835,6 @@ jobs:
         		for (u32& h : s_held) h = 0;
         	}''')
         print('CrowPS2 V3.1 engine and experiment patches applied')
-        PYTHON
-        git diff --check
-    - name: Add adaptive frame presentation skipping
-      shell: bash
-      run: |
-        python - <<'PYTHON'
-        from pathlib import Path
-
-        def change(file, old, new):
-            p=Path(file); data=p.read_bytes(); nl=b'\r\n' if b'\r\n' in data else b'\n'
-            a=old.encode().replace(b'\n',nl); b=new.encode().replace(b'\n',nl)
-            assert data.count(a)==1,(file,old[:100],data.count(a))
-            p.write_bytes(data.replace(a,b))
-
-        # Keep the new setting in the GS configuration so it is loaded, compared, and
-        # propagated on the GS thread using the same mechanisms as other GS toggles.
-        change('pcsx2/Config.h', 'OrganizeVideoCaptureByGame : 1;', 'OrganizeVideoCaptureByGame : 1,\n\t\t\t\t\tCrowAdaptiveFrameSkip : 1;')
-        change('pcsx2/Pcsx2Config.cpp', 'SkipDuplicateFrames = true;', 'SkipDuplicateFrames = true;\n\tCrowAdaptiveFrameSkip = false;')
-        change('pcsx2/Pcsx2Config.cpp', 'SettingsWrapBitBool(SkipDuplicateFrames);', 'SettingsWrapBitBool(SkipDuplicateFrames);\n\tSettingsWrapBitBool(CrowAdaptiveFrameSkip);')
-
-        # Standalone state machine, also suitable for host-side tests.
-        Path('pcsx2/GS/Renderers/Common/CrowAdaptivePresent.h').write_text(r"""// SPDX-License-Identifier: GPL-3.0+
-        #pragma once
-
-        // CrowPS2: adaptive *presentation* skip. Never skip guest GS commands or Merge().
-        // One observation per approximately one second. Levels aim at a total skip
-        // fraction of 1/4, 1/2, or 2/3, including already skipped duplicate frames.
-        class CrowAdaptivePresent
-        {
-        public:
-        	void Reset()
-        	{
-        		*this = CrowAdaptivePresent{};
-        	}
-
-        	void Observe(double speed)
-        	{
-        		if (!(speed > 0.0 && speed < 300.0))
-        			return;
-        		if (m_cooldown > 0)
-        		{
-        			--m_cooldown;
-        			return;
-        		}
-        		if (speed < 96.0)
-        		{
-        			m_good = 0;
-        			if (m_level == 0)
-        			{
-        				if (m_slow == 0)
-        					m_baseline = speed;
-        				else
-        					m_baseline = (m_baseline + speed) * 0.5;
-        			}
-        			if (++m_slow >= 2 && m_level < 3)
-        			{
-        				SetLevel(m_level + 1);
-        				m_slow = 0;
-        				m_max_samples = 0;
-        				m_max_sum = 0.0;
-        			}
-        			else if (m_level == 3)
-        			{
-        				m_max_sum += speed;
-        				if (++m_max_samples >= 4)
-        				{
-        					// No meaningful benefit: restore normal presentation, then
-        					// allow a new trial in a different gameplay scene.
-        					if (m_max_sum / m_max_samples < m_baseline + 2.0)
-        					{
-        						Reset();
-        						m_cooldown = 8;
-        						return;
-        					}
-        					m_max_samples = 0;
-        					m_max_sum = 0.0;
-        				}
-        			}
-        		}
-        		else if (speed >= 99.0)
-        		{
-        			m_slow = 0;
-        			m_max_samples = 0;
-        			m_max_sum = 0.0;
-        			if (++m_good >= 5 && m_level > 0)
-        			{
-        				SetLevel(m_level - 1);
-        				m_good = 0;
-        			}
-        			if (m_level == 0)
-        				m_good = 0;
-        		}
-        		else
-        		{
-        			m_slow = m_good = m_max_samples = 0;
-        			m_max_sum = 0.0;
-        		}
-        	}
-
-        	// Account for duplicate skipping so a 30-fps game does not unnecessarily
-        	// lose additional unique frames at the lower skip levels.
-        	bool ShouldSkip(bool duplicate)
-        	{
-        		if (m_level == 0)
-        		{
-        			m_consecutive = duplicate ? (m_consecutive < 3 ? m_consecutive + 1 : 3) : 0;
-        			return duplicate;
-        		}
-        		constexpr int credits[4] = {0, 3, 6, 8};
-        		m_credit += credits[m_level];
-        		if (m_credit > 24)
-        			m_credit = 24;
-        		const bool skip = m_consecutive < 2 && (duplicate || m_credit >= 12);
-        		if (skip)
-        		{
-        			m_credit -= 12;
-        			if (m_credit < -12)
-        				m_credit = -12;
-        			++m_consecutive;
-        		}
-        		else
-        		{
-        			m_consecutive = 0;
-        		}
-        		return skip;
-        	}
-
-        	int Level() const { return m_level; }
-
-        private:
-        	void SetLevel(int level)
-        	{
-        		m_level = level;
-        		m_credit = 0;
-        	}
-
-        	int m_level = 0;
-        	int m_credit = 0;
-        	int m_consecutive = 0;
-        	int m_slow = 0;
-        	int m_good = 0;
-        	int m_cooldown = 0;
-        	int m_max_samples = 0;
-        	double m_baseline = 0.0;
-        	double m_max_sum = 0.0;
-        };
-        """, encoding='utf-8')
-        change('pcsx2/GS/Renderers/Common/GSRenderer.h', '#include "GS/GSState.h"', '#include "GS/GSState.h"\n#include "CrowAdaptivePresent.h"')
-        change('pcsx2/GS/Renderers/Common/GSRenderer.h', 'u32 m_skipped_duplicate_frames = 0;', r'''u32 m_skipped_duplicate_frames = 0;
-        #if defined(WINRT_XBOX)
-        	CrowAdaptivePresent m_crow_adaptive_present;
-        	u64 m_crow_sample_start = 0;
-        	u32 m_crow_sample_frames = 0;
-        #endif''')
-        change('pcsx2/GS/Renderers/Common/GSRenderer.cpp', 'void GSRenderer::Reset(bool hardware_reset)\n{', r'''void GSRenderer::Reset(bool hardware_reset)
-        {
-        #if defined(WINRT_XBOX)
-        	m_crow_adaptive_present.Reset();
-        	m_crow_sample_start = 0;
-        	m_crow_sample_frames = 0;
-        #endif''')
-        # Do not skip Merge, GS command execution, guest timing, or framebuffer feedback.
-        # Only skip the final presentation using the existing skip path.
-        change('pcsx2/GS/Renderers/Common/GSRenderer.cpp', '\tconst bool blank_frame = !Merge(field);', r'''	bool crow_extra_skip = false;
-        #if defined(WINRT_XBOX)
-        	const float crow_target = VMManager::GetTargetSpeed();
-        	const float crow_rate = VMManager::GetFrameRate();
-        	const bool crow_eligible = GSConfig.CrowAdaptiveFrameSkip && VMManager::GetState() == VMState::Running &&
-        		crow_target >= 0.99f && crow_target <= 1.01f && crow_rate > 0.0f && !GSConfig.VsyncEnable &&
-        		!FullscreenUI::HasActiveWindow() && !GSCapture::IsCapturing() && !GSDumpReplayer::IsReplayingDump() &&
-        		!GSConfig.DumpGSData && !m_dump && m_snapshot.empty();
-        	if (crow_eligible)
-        	{
-        		const u64 now = Common::Timer::GetCurrentValue();
-        		if (!m_crow_sample_start)
-        			m_crow_sample_start = now;
-        		else
-        		{
-        			++m_crow_sample_frames;
-        			const double elapsed = Common::Timer::ConvertValueToSeconds(now - m_crow_sample_start);
-        			if (elapsed >= 1.0)
-        			{
-        				if (elapsed <= 3.0)
-        					m_crow_adaptive_present.Observe(100.0 * m_crow_sample_frames / (elapsed * crow_rate));
-        				else
-        					m_crow_adaptive_present.Reset();
-        				m_crow_sample_start = now;
-        				m_crow_sample_frames = 0;
-        			}
-        		}
-        		const bool decision = m_crow_adaptive_present.ShouldSkip(skip_frame);
-        		crow_extra_skip = decision && !skip_frame;
-        		skip_frame = decision;
-        	}
-        	else
-        	{
-        		m_crow_adaptive_present.Reset();
-        		m_crow_sample_start = 0;
-        		m_crow_sample_frames = 0;
-        	}
-        #endif
-        	const bool blank_frame = !Merge(field);''')
-        # Preserve the normal bookkeeping on newly skipped presentations; the upstream
-        # duplicate-frame skip path remains unchanged when the feature is disabled.
-        change('pcsx2/GS/Renderers/Common/GSRenderer.cpp', '\tif (skip_frame || g_gs_device->ShouldSkipPresentingFrame())\n\t{\n\t\tif (BeginPresentFrame(true))', r'''	if (skip_frame || g_gs_device->ShouldSkipPresentingFrame())
-        	{
-        		if (crow_extra_skip)
-        		{
-        			if (!idle_frame)
-        				g_gs_device->AgePool();
-        			g_perfmon.EndFrame(idle_frame);
-        			if ((g_perfmon.GetFrame() & 0x1f) == 0)
-        				g_perfmon.Update();
-        		}
-        		if (BeginPresentFrame(true))''')
-        # Settings only: no new pause-menu rows, and profile switches do not override it.
-        change('pcsx2/ImGui/FullscreenUI_Settings.cpp', '\tMenuHeading("Performance Testing (optional)");', r'''	MenuHeading("Performance Testing (optional)");
-        	DrawToggleSetting(bsi, "Adaptive Frame Skip", "Experimental: targets full speed by dropping some displayed frames. Does not skip PS2 graphics commands. Requires VSync off; may not help CPU-bound games.", "EmuCore/GS", "CrowAdaptiveFrameSkip", false);''')
-        print('CrowPS2 V3.2 adaptive presentation patch applied')
-        PYTHON
-        git diff --check
-    - name: Add CrowPS2 V4 adaptive performance calibration
-      shell: bash
-      run: |
-        python - <<'PYTHON'
-        from pathlib import Path
-        TUNER_HEADER = '// SPDX-License-Identifier: GPL-3.0-or-later\n#pragma once\n#include <array>\n#include <cmath>\n#include <algorithm>\n\n// CPU-thread-owned controller. Samples represent guest VPS speed and internal FPS,\n// not displayed FPS. Every trial is bracketed by two incumbent measurements.\nnamespace CrowAdaptive\n{\nstruct Sample { double speed, fps, ee, vu, gs, gpu; };\nstruct Result { int choice = -1; bool remember = false; };\nclass Tuner\n{\npublic:\n    void Start(int choice)\n    {\n        *this = Tuner{};\n        m_best = std::clamp(choice, 0, 3);\n        m_tried[m_best] = true;\n    }\n    int Best() const { return m_best; }\n    // Interruptions discard incomplete trials and restore the verified incumbent.\n    Result Interrupt()\n    {\n        const bool restore = m_phase != Baseline;\n        const int best = m_best;\n        // Interrupted trials stay marked as attempted to bound overhead per session.\n        m_phase = Baseline;\n        ResetWindow();\n        return {restore ? best : -1, false};\n    }\n    Result Observe(const Sample& s)\n    {\n        if (!std::isfinite(s.speed) || !std::isfinite(s.fps) || s.speed <= 0 || s.speed > 110 || s.fps <= 0 || s.fps > 120)\n            return Interrupt();\n        if (m_warmup > 0) { --m_warmup; return {}; }\n        m_sum.speed += s.speed; m_sum.fps += s.fps;\n        m_sum.ee += s.ee; m_sum.vu += s.vu; m_sum.gs += s.gs; m_sum.gpu += s.gpu;\n        m_min_speed = std::min(m_min_speed, s.speed); m_max_speed = std::max(m_max_speed, s.speed);\n        if (++m_n < 10) return {};\n        Sample avg{m_sum.speed/m_n, m_sum.fps/m_n, m_sum.ee/m_n, m_sum.vu/m_n, m_sum.gs/m_n, m_sum.gpu/m_n};\n        const bool stable = (m_max_speed - m_min_speed <= 12.0);\n        ResetWindow();\n        if (!stable) return Interrupt();\n        if (m_phase == Baseline)\n        {\n            if (avg.speed >= 98.5) return {};\n            // If graphics thread is saturated, favor overlap; otherwise test full\n            // accurate readback first. CPU/GPU counters are hints, not proof.\n            const std::array<int,4> order = avg.gs >= 85.0 ? std::array<int,4>{1,3,2,0} : std::array<int,4>{2,3,1,0};\n            for (int candidate : order)\n            {\n                if (!m_tried[candidate])\n                {\n                    m_trial = candidate; m_tried[candidate] = true; m_before = avg;\n                    m_phase = Trial; return {m_trial, false};\n                }\n            }\n            return {}; // bounded: no continual expensive settings changes\n        }\n        if (m_phase == Trial)\n        {\n            m_candidate = avg; m_phase = Verify; return {m_best, false};\n        }\n        // Compare both speed and internal FPS with baseline measurements. Reject\n        // scene changes, regressions and marginal/noisy wins. A/B/A is not a\n        // controlled benchmark, but is more conservative than a single window.\n        m_phase = Baseline;\n        const double ref_speed = std::max(m_before.speed, avg.speed);\n        const double ref_fps = std::max(m_before.fps, avg.fps);\n        const bool comparable = std::abs(m_before.speed - avg.speed) <= 5.0 &&\n            std::abs(m_before.fps - avg.fps) <= std::max(1.0, ref_fps * 0.08);\n        const bool speed_win = m_candidate.speed >= ref_speed + 2.0 && m_candidate.fps >= ref_fps * 0.99;\n        const bool fps_win = m_candidate.fps >= ref_fps * 1.04 && m_candidate.speed >= ref_speed - 0.5;\n        if (comparable && (speed_win || fps_win))\n        {\n            m_best = m_trial;\n            return {m_best, true};\n        }\n        return {};\n    }\nprivate:\n    enum Phase { Baseline, Trial, Verify };\n    void ResetWindow()\n    {\n        m_sum = {}; m_n = 0; m_warmup = 4;\n        m_min_speed = 1000; m_max_speed = 0;\n    }\n    Phase m_phase = Baseline;\n    int m_best = 0, m_trial = 0, m_n = 0, m_warmup = 4;\n    std::array<bool,4> m_tried{};\n    Sample m_sum{}, m_before{}, m_candidate{};\n    double m_min_speed = 1000, m_max_speed = 0;\n};\n}\n'
-        
-        def change(file, old, new):
-            p=Path(file); data=p.read_bytes(); nl=b'\r\n' if b'\r\n' in data else b'\n'
-            a=old.encode().replace(b'\n',nl); b=new.encode().replace(b'\n',nl)
-            assert data.count(a)==1,(file,old[:100],data.count(a))
-            p.write_bytes(data.replace(a,b))
-        
-        settings='pcsx2/ImGui/FullscreenUI_Settings.cpp'
-        change(settings,'static constexpr const char* s_crow_profiles[] = {"Balanced", "Performance", "Maximum"};','static constexpr const char* s_crow_profiles[] = {"Balanced", "Performance", "Maximum", "Adaptive (Target 100%)"};')
-        change(settings,'\tconst bool max = level >= 2;\n\tconst char* gs = "EmuCore/GS";', '\tconst bool max = level == 2;\n\tconst char* gs = "EmuCore/GS";')
-        change(settings,'static_cast<int>(level >= 1 ? AccBlendLevel::Minimum : AccBlendLevel::Basic)', 'static_cast<int>((level == 1 || level == 2) ? AccBlendLevel::Minimum : AccBlendLevel::Basic)')
-        change(settings,'\tconst int profile = (raw >= 0 && raw <= 2) ? raw : 0;', '\tconst int profile = (raw >= 0 && raw <= 3) ? raw : 0;')
-        change(settings,'for (int i = 0; i < 3; i++) choices.emplace_back(s_crow_profiles[i], i == profile);','for (int i = 0; i < 4; i++) choices.emplace_back(s_crow_profiles[i], i == profile);')
-        change(settings,'if (index < 0 || index > 2) return;\n\t\t\tconst auto apply = [index]() {','if (index < 0 || index > 3) return;\n\t\t\tconst auto apply = [index]() {')
-        change(settings,'\tMenuHeading("Performance Testing (optional)");','''\tMenuHeading("Performance Testing (optional)");
-        \t// The Adaptive profile enables presentation skipping and tests safe settings.
-        \t// No learned result is shared between different base renderer/CPU settings.
-        \tif (bsi->GetIntValue("UI", "CrowProfile", 0) == 3)
-        \t\tMenuButton("Adaptive Performance", "Automatically compares queue depth and accurate readbacks. Learns per disc; GPU API and MTVU remain manual.", false);
-        \tif (MenuButton("Reset Adaptive Learning", "Forget learned performance choices. Does not delete saves or change your manual settings.", !VMManager::HasValidVM()))
-        \t\tOpenConfirmMessageDialog("Reset Adaptive Learning?", "Forget all learned performance choices?", [](bool confirmed) {
-        \t\t\tif (!confirmed) return;
-        \t\t\tauto lock = Host::GetSettingsLock();
-        \t\t\tSettingsInterface* global = GetEditingSettingsInterface(false);
-        \t\t\tglobal->RemoveSection("CrowAdaptiveV4");
-        \t\t\tSetSettingsChanged(global);
-        \t\t});''')
-        change(settings, 'Experimental: targets full speed by dropping some displayed frames. Does not skip PS2 graphics commands. Requires VSync off; may not help CPU-bound games.', 'Automatically enabled by the Adaptive profile; optional with other profiles. Skips final presentation only, not guest graphics commands.')
-        # Header-only controller is also compiled by the host-side test harness.
-        Path('pcsx2-uwp/src/CrowAdaptiveTuner.h').write_text(TUNER_HEADER, encoding='utf-8')
-        # Runtime-only override, applied before normal compatibility fixes. No user base
-        # values are changed. Learned choice is keyed to disc CRC + base settings.
-        vm='pcsx2/VMManager.cpp'
-        change('pcsx2/VMManager.h','\tvoid ApplySettings();','''\tvoid ApplySettings();
-        #if defined(WINRT_XBOX)
-        \t// All except CrowAdaptiveActive are called only on the emulation CPU thread.
-        \tbool CrowAdaptiveActive();
-        \tstd::string CrowAdaptiveKey();
-        \tint CrowAdaptiveChoice();
-        	u64 CrowAdaptiveEpoch();
-        \tvoid CrowResetAdaptive();
-        \tvoid CrowSelectAdaptiveChoice(int choice, bool remember);
-        #endif''')
-        change(vm,'void VMManager::LoadCoreSettings(SettingsInterface& si)\n{',r'''#if defined(WINRT_XBOX)
-        static std::atomic<bool> s_crow_adaptive_active{false};
-        static std::string s_crow_adaptive_key, s_crow_override_key;
-        static int s_crow_adaptive_choice = 0, s_crow_override = 0;
-        static u64 s_crow_adaptive_epoch = 0;
-        
-        bool VMManager::CrowAdaptiveActive() { return s_crow_adaptive_active.load(std::memory_order_acquire); }
-        std::string VMManager::CrowAdaptiveKey() { return s_crow_adaptive_key; }
-        int VMManager::CrowAdaptiveChoice() { return s_crow_adaptive_choice; }
-        u64 VMManager::CrowAdaptiveEpoch() { return s_crow_adaptive_epoch; }
-        void VMManager::CrowResetAdaptive()
-        {
-            s_crow_adaptive_active.store(false, std::memory_order_release);
-            s_crow_adaptive_key.clear(); s_crow_override_key.clear();
-            ++s_crow_adaptive_epoch;
-            s_crow_adaptive_choice = s_crow_override = 0;
-        }
-        void VMManager::CrowSelectAdaptiveChoice(int choice, bool remember)
-        {
-            if (GetState() != VMState::Running || s_crow_adaptive_key.empty() || choice < 0 || choice > 3)
-                return;
-            const std::string key = s_crow_adaptive_key;
-            s_crow_override_key = key;
-            s_crow_override = choice;
-            if (remember)
-            {
-                Host::SetBaseIntSettingValue("CrowAdaptiveV4", key.c_str(), choice);
-                Host::CommitBaseSettingChanges();
-            }
-            if (choice != s_crow_adaptive_choice)
-            {
-                Console.WriteLn(fmt::format("CrowPS2 Adaptive: {} choice {} for {}", remember ? "accepted" : "testing/restoring", choice, key));
-                ApplySettings();
-            }
-        }
-        
-        static void CrowLoadAdaptive(SettingsInterface& si)
-        {
-            // Called under Host's settings lock. Do not call the locking Host getters here.
-            const bool enabled = si.GetIntValue("UI", "CrowProfile", 0) == 3 && !Achievements::IsHardcoreModeActive() && !GSDumpReplayer::IsReplayingDump();
-            s_crow_adaptive_active.store(false, std::memory_order_release);
-            const std::string old_key = std::move(s_crow_adaptive_key);
-            s_crow_adaptive_key.clear();
-            s_crow_adaptive_choice = 0;
-            if (!enabled)
-            {
-                s_crow_override_key.clear();
-                if (!old_key.empty()) ++s_crow_adaptive_epoch;
-                return;
-            }
-            // Frame skipping is presentation-only and remains subject to V3.2 safeguards.
-            EmuConfig.GS.CrowAdaptiveFrameSkip = true;
-            const auto serial = VMManager::GetDiscSerial();
-            const auto crc = VMManager::GetDiscCRC();
-            if (serial.empty() || !crc || (EmuConfig.GS.Renderer != GSRendererType::DX11 && EmuConfig.GS.Renderer != GSRendererType::DX12))
-            {
-                s_crow_override_key.clear();
-                if (!old_key.empty()) ++s_crow_adaptive_epoch;
-                return;
-            }
-            const auto& gs = EmuConfig.GS;
-            s_crow_adaptive_key = fmt::format("{}_{:08X}_r{}_vu{}_pin{}_layout{}_q{}_rb{}_blend{}_res{}", serial, crc,
-                static_cast<int>(gs.Renderer), int(EmuConfig.Speedhacks.vuThread), int(EmuConfig.EnableThreadPinning), EmuConfig.XboxOneAffinityLayout,
-                gs.VsyncQueueSize, static_cast<int>(gs.HWDownloadMode), static_cast<int>(gs.AccurateBlendingUnit), gs.UpscaleMultiplier);
-            if (old_key != s_crow_adaptive_key)
-            {
-                ++s_crow_adaptive_epoch;
-                s_crow_override_key.clear();
-            }
-            const SettingsInterface* base = Host::Internal::GetBaseSettingsLayer();
-            const int saved = base ? base->GetIntValue("CrowAdaptiveV4", s_crow_adaptive_key.c_str(), 0) : 0;
-            const int choice = std::clamp(s_crow_override_key == s_crow_adaptive_key ? s_crow_override : saved, 0, 3);
-            s_crow_adaptive_choice = choice;
-            if (choice & 1) EmuConfig.GS.VsyncQueueSize = 3;
-            if ((choice & 2) && EmuConfig.GS.HWDownloadMode == GSHardwareDownloadMode::Enabled)
-                EmuConfig.GS.HWDownloadMode = GSHardwareDownloadMode::EnabledForceFull;
-            s_crow_adaptive_active.store(true, std::memory_order_release);
-        }
-        #endif
-        
-        void VMManager::LoadCoreSettings(SettingsInterface& si)
-        {''')
-        change(vm,'\t// Force MTVU off when playing back GS dumps, it doesn\'t get used.','''#if defined(WINRT_XBOX)
-        \tCrowLoadAdaptive(si);
-        #endif
-        
-        \t// Force MTVU off when playing back GS dumps, it doesn't get used.''')
-        # GS-thread metric snapshot; enqueue at most one callback; only the CPU thread
-        # changes runtime settings. Track pause, boot, disc changes, and long sample gaps.
-        host='pcsx2-uwp/src/UWPHost.cpp'
-        change(host,'#include "GameVaultHost.h"','#include "GameVaultHost.h"\n#include "CrowAdaptiveTuner.h"\n#include "pcsx2/GS/GSCapture.h"')
-        change(host,'void Host::OnVMStarting()\n{\n\ts_vm_generation.fetch_add(1, std::memory_order_acq_rel);','void Host::OnVMStarting()\n{\n\tVMManager::CrowResetAdaptive();\n\ts_vm_generation.fetch_add(1, std::memory_order_acq_rel);')
-        change(host,'void Host::OnVMDestroyed()\n{\n\ts_gv_vm_start_ms.store(0, std::memory_order_release);','void Host::OnVMDestroyed()\n{\n\tVMManager::CrowResetAdaptive();\n\ts_gv_vm_start_ms.store(0, std::memory_order_release);')
-        change(host,'void Host::OnPerformanceMetricsUpdated()\n{',r'''static void CrowAdaptiveSample()
-        {
-            static std::atomic<bool> pending{false};
-            if (!VMManager::CrowAdaptiveActive() || VMManager::GetState() != VMState::Running ||
-                FullscreenUI::HasActiveWindow() || GSCapture::IsCapturing() || GSDumpReplayer::IsReplayingDump() ||
-                VMManager::GetTargetSpeed() < 0.99f || VMManager::GetTargetSpeed() > 1.01f)
-                return;
-            if (pending.exchange(true, std::memory_order_acq_rel)) return;
-            const u64 generation = s_vm_generation.load(std::memory_order_acquire);
-            const u64 now = GvNowMs();
-            const CrowAdaptive::Sample sample{PerformanceMetrics::GetSpeed(), PerformanceMetrics::GetInternalFPS(),
-                PerformanceMetrics::GetCPUThreadUsage(), PerformanceMetrics::GetVUThreadUsage(),
-                PerformanceMetrics::GetGSThreadUsage(), PerformanceMetrics::GetGPUUsage()};
-            Host::RunOnCPUThread([generation, now, sample]() {
-                struct ClearPending { std::atomic<bool>& flag; ~ClearPending() { flag.store(false, std::memory_order_release); } } clear{pending};
-                static CrowAdaptive::Tuner tuner;
-                static std::string key;
-                static u64 last = 0, last_generation = 0, last_epoch = 0;
-                if (generation != s_vm_generation.load(std::memory_order_acquire) || VMManager::GetState() != VMState::Running ||
-                    !VMManager::CrowAdaptiveActive() || !VMManager::Internal::HasBootedELF() ||
-                    VMManager::GetTargetSpeed() < 0.99f || VMManager::GetTargetSpeed() > 1.01f)
-                    return;
-                if (GvNowMs() - now > 2000) return; // discard delayed metrics
-                const std::string current = VMManager::CrowAdaptiveKey();
-                if (current.empty()) return;
-                const u64 epoch = VMManager::CrowAdaptiveEpoch();
-                if (current != key || generation != last_generation || epoch != last_epoch)
-                {
-                    key = current; last_generation = generation; last_epoch = epoch; last = 0;
-                    tuner.Start(VMManager::CrowAdaptiveChoice());
-                }
-                if (last && now - last > 2500)
-                {
-                    const auto restore = tuner.Interrupt();
-                    if (restore.choice >= 0) VMManager::CrowSelectAdaptiveChoice(restore.choice, false);
-                }
-                last = now;
-                const auto result = tuner.Observe(sample);
-                if (result.choice >= 0) VMManager::CrowSelectAdaptiveChoice(result.choice, result.remember);
-            });
-        }
-        
-        void Host::OnPerformanceMetricsUpdated()
-        {''')
-        change(host,'\t\tGvTracker();\n\t// OSD handles the numbers.', '\t\tGvTracker();\n\tCrowAdaptiveSample();\n\t// OSD handles the numbers.')
-        print('CrowPS2 V4 adaptive profile and calibration patch applied')
         PYTHON
         git diff --check
     - name: Add CrowPS2 V4.1 automatic BIOS discovery
@@ -4005,266 +3596,6 @@ jobs:
         print('V6.15: EE and IOP future interrupt deferrals and masked IOP poll fast path')
         PYTHON
         git diff --check
-    - name: Add opt-in adaptive EE cycle rate trials
-      shell: bash
-      run: |
-        python - <<'PYTHON'
-        from pathlib import Path
-
-        def change(file, old, new):
-            p=Path(file); d=p.read_bytes(); nl=b'\r\n' if b'\r\n' in d else b'\n'
-            a=old.encode().replace(b'\n',nl); b=new.encode().replace(b'\n',nl)
-            assert d.count(a)==1,(file,old[:100],d.count(a))
-            p.write_bytes(d.replace(a,b))
-
-        settings='pcsx2/ImGui/FullscreenUI_Settings.cpp'
-        change(settings, '\tMenuHeading("Performance Testing (optional)");', '''\tMenuHeading("Performance Testing (optional)");
-        \tDrawToggleSetting(bsi, "Adaptive EE Underclocking", "EXPERIMENTAL: with Adaptive profile only, compare guest EE cycle rates 100%, 75%, and 60%. Can affect timing, audio and compatibility. Changes reset CPU caches and can hitch. Off restores normal configured timing.", "UI", "CrowAdaptiveEE", false);''')
-        change(settings, 'Automatically compares queue depth and accurate readbacks. Learns per disc; GPU API and MTVU remain manual.', 'Compares queue depth and accurate readbacks, or tests EE timing when Adaptive EE Underclocking is enabled. GPU API and MTVU remain manual.')
-        vm='pcsx2/VMManager.cpp'
-        change('pcsx2/VMManager.h','\tint CrowAdaptiveChoice();','\tint CrowAdaptiveChoice();\n\tbool CrowAdaptiveEEMode();\n\tbool CrowAdaptiveEEAllowed();')
-        change(vm,'static int s_crow_adaptive_choice = 0, s_crow_override = 0;', '''static int s_crow_adaptive_choice = 0, s_crow_override = 0;
-        static bool s_crow_ee_mode = false;
-        static int s_crow_ee_level = 0;''')
-        change(vm,'int VMManager::CrowAdaptiveChoice() { return s_crow_adaptive_choice; }', '''int VMManager::CrowAdaptiveChoice() { return s_crow_ee_mode ? s_crow_ee_level : s_crow_adaptive_choice; }
-        bool VMManager::CrowAdaptiveEEMode() { return s_crow_ee_mode; }
-        bool VMManager::CrowAdaptiveEEAllowed()
-        {
-            // Game DB fixes are applied after our override. Do not fight a conflicting fix.
-            return s_crow_ee_mode && EmuConfig.Speedhacks.EECycleRate == -s_crow_ee_level && EmuConfig.Speedhacks.EECycleSkip == 0;
-        }''')
-        change(vm,'s_crow_adaptive_choice = s_crow_override = 0;','s_crow_adaptive_choice = s_crow_override = 0;\n    s_crow_ee_mode = false; s_crow_ee_level = 0;')
-        change(vm,'    const std::string key = s_crow_adaptive_key;\n    s_crow_override_key = key;', '''    if (s_crow_ee_mode)
-            {
-                if (choice > 2 || choice == s_crow_ee_level || !CrowAdaptiveEEAllowed()) return;
-                // Normal settings path waits for GS/VU and invalidates CPU caches when
-                // Speedhacks change. Never change the clock directly from the GS thread.
-                s_crow_ee_level = choice;
-                ApplySettings();
-                Console.WriteLn(fmt::format("CrowPS2 Adaptive EE: requested cycle rate {}, effective {}", -choice, int(EmuConfig.Speedhacks.EECycleRate)));
-                return; // Do not persist guest timing trials to disk.
-            }
-            const std::string key = s_crow_adaptive_key;
-            s_crow_override_key = key;''')
-        change(vm,'    s_crow_adaptive_choice = 0;\n    if (!enabled)', '''    s_crow_adaptive_choice = 0;
-            const bool ee_requested = enabled && si.GetBoolValue("UI", "CrowAdaptiveEE", false) &&
-                EmuConfig.Speedhacks.EECycleRate == 0 && EmuConfig.Speedhacks.EECycleSkip == 0;
-            s_crow_ee_mode = false;
-            if (!enabled)''')
-        # Clear on every early exit.
-        change(vm,'    if (!enabled)\n    {\n        s_crow_override_key.clear();','    if (!enabled)\n    {\n        s_crow_ee_level = 0;\n        s_crow_override_key.clear();')
-        change(vm,'    if (serial.empty() || !crc || (EmuConfig.GS.Renderer != GSRendererType::DX11 && EmuConfig.GS.Renderer != GSRendererType::DX12))\n    {\n        s_crow_override_key.clear();','    if (serial.empty() || !crc || (EmuConfig.GS.Renderer != GSRendererType::DX11 && EmuConfig.GS.Renderer != GSRendererType::DX12))\n    {\n        s_crow_ee_level = 0;\n        s_crow_override_key.clear();')
-        change(vm,'    if (old_key != s_crow_adaptive_key)\n    {\n        ++s_crow_adaptive_epoch;','''    // Keep learned graphics settings separate from transient EE trials.
-            const std::string graphics_key = s_crow_adaptive_key;
-            if (ee_requested) s_crow_adaptive_key += "_ee_trial";
-            if (old_key != s_crow_adaptive_key)
-            {
-                s_crow_ee_level = 0;
-                ++s_crow_adaptive_epoch;''')
-        change(vm,'base->GetIntValue("CrowAdaptiveV4", s_crow_adaptive_key.c_str(), 0)', 'base->GetIntValue("CrowAdaptiveV4", graphics_key.c_str(), 0)')
-        change(vm,'    s_crow_adaptive_active.store(true, std::memory_order_release);\n}', '''    s_crow_ee_mode = ee_requested;
-            if (s_crow_ee_mode)
-                EmuConfig.Speedhacks.EECycleRate = -s_crow_ee_level;
-            else
-                s_crow_ee_level = 0;
-            s_crow_adaptive_active.store(true, std::memory_order_release);
-        }''')
-        # Extend existing bounded A/B/A controller. Graphics mode remains exactly the old logic.
-        h='pcsx2-uwp/src/CrowAdaptiveTuner.h'
-        change(h,'void Start(int choice)\n    {\n        *this = Tuner{};\n        m_best = std::clamp(choice, 0, 3);','void Start(int choice, bool ee = false)\n    {\n        *this = Tuner{};\n        m_ee = ee;\n        m_best = std::clamp(choice, 0, ee ? 2 : 3);')
-        change(h,'            if (avg.speed >= 98.5) return {};','''            if (m_ee)
-                    {
-                        // A single conservative restoration probe when there is ample headroom.
-                        if (avg.speed >= 98.5 && avg.ee < 70.0 && m_best > 0 && !m_recovery_tried)
-                        {
-                            m_recovery_tried = true;
-                            m_trial = m_best - 1; m_before = avg; m_phase = Trial;
-                            return {m_trial, false};
-                        }
-                        if (avg.speed >= 97.0 || avg.ee < 90.0) return {};
-                        // Test nominal 75% then 60% only if 75% proved beneficial.
-                        const int candidate = m_best + 1;
-                        if (candidate > 2 || m_tried[candidate]) return {};
-                        m_tried[candidate] = true; m_trial = candidate; m_before = avg; m_phase = Trial;
-                        return {m_trial, false};
-                    }
-                    if (avg.speed >= 98.5) return {};''')
-        change(h,'        if (comparable && (speed_win || fps_win))','''        // Guest FPS per unit of emulated time is another guard against a
-                // misleading increase in VPS. It cannot prove game logic is correct.
-                const double ref_guest = std::max(m_before.fps / m_before.speed, avg.fps / avg.speed);
-                const bool guest_ok = m_candidate.fps / m_candidate.speed >= ref_guest * 0.95;
-                const bool ee_win = guest_ok && (m_trial < m_best ?
-                    (m_candidate.speed >= 98.0 && m_candidate.fps >= ref_fps * 0.99) : speed_win);
-                if (comparable && (m_ee ? ee_win : (speed_win || fps_win)))''')
-        change(h,'            return {m_best, true};','            return {m_best, !m_ee};')
-        change(h,'    Phase m_phase = Baseline;','    bool m_ee = false, m_recovery_tried = false;\n    Phase m_phase = Baseline;')
-        # Longer EE windows allow recompiler caches to warm after rate changes.
-        change(h,'        if (++m_n < 10) return {};','        if (++m_n < (m_ee ? 12 : 10)) return {};')
-        change(h,'m_warmup = 4;\n        m_min_speed', 'm_warmup = m_ee ? 8 : 4;\n        m_min_speed')
-        # Handle a game fix that enforces a different cycle rate without repeatedly trying.
-        host='pcsx2-uwp/src/UWPHost.cpp'
-        change(host,'            tuner.Start(VMManager::CrowAdaptiveChoice());','            tuner.Start(VMManager::CrowAdaptiveChoice(), VMManager::CrowAdaptiveEEMode());')
-        change(host,'        if (last && now - last > 2500)','        if (VMManager::CrowAdaptiveEEMode() && !VMManager::CrowAdaptiveEEAllowed()) return;\n        if (last && now - last > 2500)')
-        print('CrowPS2 V6.6.1 optional adaptive EE patch applied')
-        PYTHON
-        git diff --check
-    - name: Add V6.8 adaptive EE cycle skipping and combined timing trials
-      shell: bash
-      run: |
-        python - <<'PYTHON'
-        from pathlib import Path
-
-        def change(file, old, new):
-            p=Path(file); d=p.read_bytes(); nl=b'\r\n' if b'\r\n' in d else b'\n'
-            a=old.encode().replace(b'\n',nl); b=new.encode().replace(b'\n',nl)
-            assert d.count(a)==1,(file,old[:120],d.count(a))
-            p.write_bytes(d.replace(a,b))
-
-        # Existing adaptive rate setting and new independently opt-in cycle skipping.
-        settings='pcsx2/ImGui/FullscreenUI_Settings.cpp'
-        change(settings, '"UI", "CrowAdaptiveEE", false);', '''"UI", "CrowAdaptiveEE", false);
-        \tDrawToggleSetting(bsi, "Adaptive EE Cycle Skipping", "EXPERIMENTAL: Adaptive profile tests Mild, Moderate and Maximum Underclock (cycle skipping 1-3). Can cause stutter, bad timing or lower game FPS. Restores normal timing when disabled. Enable separately or with Adaptive EE Underclocking.", "UI", "CrowAdaptiveEESkip", false);''')
-        change(settings, 'Compares queue depth and accurate readbacks, or tests EE timing when Adaptive EE Underclocking is enabled. GPU API and MTVU remain manual.', 'Tests graphics settings, or EE timing if either adaptive EE option is enabled. GPU API and MTVU remain manual.')
-        # Encoding: choice = skip * 3 + rate level. Existing rate-only choices 0..2 unchanged.
-        vm='pcsx2/VMManager.cpp'
-        change('pcsx2/VMManager.h','\tbool CrowAdaptiveEEMode();','\tbool CrowAdaptiveEEMode();\n\tbool CrowAdaptiveEERateEnabled();\n\tbool CrowAdaptiveEESkipEnabled();')
-        change(vm,'static bool s_crow_ee_mode = false;', '''static bool s_crow_ee_mode = false;
-        static bool s_crow_ee_rate = false, s_crow_ee_skip = false, s_crow_ee_blocked = false;''')
-        change(vm,'bool VMManager::CrowAdaptiveEEMode() { return s_crow_ee_mode; }','''bool VMManager::CrowAdaptiveEEMode() { return s_crow_ee_mode; }
-        bool VMManager::CrowAdaptiveEERateEnabled() { return s_crow_ee_rate; }
-        bool VMManager::CrowAdaptiveEESkipEnabled() { return s_crow_ee_skip; }''')
-        change(vm,'return s_crow_ee_mode && EmuConfig.Speedhacks.EECycleRate == -s_crow_ee_level && EmuConfig.Speedhacks.EECycleSkip == 0;', '''return s_crow_ee_mode && !s_crow_ee_blocked &&
-                EmuConfig.Speedhacks.EECycleRate == -(s_crow_ee_level % 3) &&
-                EmuConfig.Speedhacks.EECycleSkip == s_crow_ee_level / 3;''')
-        change(vm,'s_crow_ee_mode = false; s_crow_ee_level = 0;', 's_crow_ee_mode = false; s_crow_ee_level = 0;\n    s_crow_ee_rate = s_crow_ee_skip = s_crow_ee_blocked = false;')
-        change(vm,'choice < 0 || choice > 3)', 'choice < 0 || choice > (s_crow_ee_mode ? 11 : 3))')
-        change(vm,'if (choice > 2 || choice == s_crow_ee_level || !CrowAdaptiveEEAllowed()) return;', '''if (choice == s_crow_ee_level || !CrowAdaptiveEEAllowed() ||
-                    (!s_crow_ee_rate && choice % 3 != 0) || (!s_crow_ee_skip && choice / 3 != 0)) return;''')
-        change(vm,'Console.WriteLn(fmt::format("CrowPS2 Adaptive EE: requested cycle rate {}, effective {}", -choice, int(EmuConfig.Speedhacks.EECycleRate)));', '''Console.WriteLn(fmt::format("CrowPS2 Adaptive EE: requested rate {}, skip {}; effective rate {}, skip {}", -(choice % 3), choice / 3, int(EmuConfig.Speedhacks.EECycleRate), int(EmuConfig.Speedhacks.EECycleSkip)));''')
-        change(vm,'''const bool ee_requested = enabled && si.GetBoolValue("UI", "CrowAdaptiveEE", false) &&
-                EmuConfig.Speedhacks.EECycleRate == 0 && EmuConfig.Speedhacks.EECycleSkip == 0;''','''const bool timing_default = EmuConfig.Speedhacks.EECycleRate == 0 && EmuConfig.Speedhacks.EECycleSkip == 0;
-            s_crow_ee_rate = enabled && timing_default && si.GetBoolValue("UI", "CrowAdaptiveEE", false);
-            s_crow_ee_skip = enabled && timing_default && si.GetBoolValue("UI", "CrowAdaptiveEESkip", false);
-            const bool ee_requested = s_crow_ee_rate || s_crow_ee_skip;''')
-        change(vm,'if (ee_requested) s_crow_adaptive_key += "_ee_trial";', 'if (ee_requested) s_crow_adaptive_key += fmt::format("_ee_trial_rate{}_skip{}", int(s_crow_ee_rate), int(s_crow_ee_skip));')
-        change(vm,'if (old_key != s_crow_adaptive_key)\n    {\n        s_crow_ee_level = 0;', 'if (old_key != s_crow_adaptive_key)\n    {\n        s_crow_ee_blocked = false;\n        s_crow_ee_level = 0;')
-        change(vm,'''s_crow_ee_mode = ee_requested;
-            if (s_crow_ee_mode)
-                EmuConfig.Speedhacks.EECycleRate = -s_crow_ee_level;
-            else
-                s_crow_ee_level = 0;''','''s_crow_ee_mode = ee_requested;
-            if (s_crow_ee_mode && !s_crow_ee_blocked)
-            {
-                EmuConfig.Speedhacks.EECycleRate = -(s_crow_ee_level % 3);
-                EmuConfig.Speedhacks.EECycleSkip = s_crow_ee_level / 3;
-            }
-            else
-                s_crow_ee_level = 0;''')
-        # Post-game-fix verification. When either field conflicts, remove both transient overrides,
-        # then reapply the original game fixes. Block new timing trials until settings key/session changes.
-        change(vm,'\tstatic void ApplyGameFixes();','''\tstatic void ApplyGameFixes();
-        #if defined(WINRT_XBOX)
-        \tstatic void CrowCheckAdaptiveTiming();
-        #endif''')
-        # ApplyGameFixes is called in LoadSettings and ApplyCoreSettings; same lock is held.
-        p=Path(vm); d=p.read_bytes(); nl=b'\r\n' if b'\r\n' in d else b'\n'
-        a=b'\t\tApplyGameFixes();'; b=a+nl+b'#if defined(WINRT_XBOX)'+nl+b'\t\tCrowCheckAdaptiveTiming();'+nl+b'#endif'
-        assert d.count(a)==2; p.write_bytes(d.replace(a,b))
-        change(vm,'void VMManager::ApplySettings()\n{','''#if defined(WINRT_XBOX)
-        void VMManager::CrowCheckAdaptiveTiming()
-        {
-            if (!s_crow_ee_mode || s_crow_ee_blocked || CrowAdaptiveEEAllowed()) return;
-            Console.WriteLn("CrowPS2 Adaptive EE: conflicting game timing fix; disabling timing trials for this configuration.");
-            s_crow_ee_level = 0;
-            s_crow_ee_blocked = true;
-            ++s_crow_adaptive_epoch;
-            // We only enter timing mode with a normal base/patch cycle rate and skip.
-            EmuConfig.Speedhacks.EECycleRate = 0;
-            EmuConfig.Speedhacks.EECycleSkip = 0;
-            ApplyGameFixes();
-        }
-        #endif
-
-        void VMManager::ApplySettings()
-        {''')
-        # The adaptive controller tests only one dimension at a time. It can explore higher
-        # skipping settings even when rate or milder skip trials fail; never persists timing.
-        h='pcsx2-uwp/src/CrowAdaptiveTuner.h'
-        change(h,'void Start(int choice, bool ee = false)', 'void Start(int choice, bool ee = false, bool rate = true, bool skip = false)')
-        change(h,'''m_ee = ee;
-                m_best = std::clamp(choice, 0, ee ? 2 : 3);''','''m_ee = ee;
-                m_rate = rate; m_skip = skip;
-                m_best = std::clamp(choice, 0, ee ? 11 : 3);
-                if (m_ee && !TimingChoiceAllowed(m_best)) m_best = 0;''')
-        change(h,'''                // A single conservative restoration probe when there is ample headroom.
-                        if (avg.speed >= 98.5 && avg.ee < 70.0 && m_best > 0 && !m_recovery_tried)
-                        {
-                            m_recovery_tried = true;
-                            m_trial = m_best - 1; m_before = avg; m_phase = Trial;
-                            return {m_trial, false};
-                        }
-                        if (avg.speed >= 97.0 || avg.ee < 90.0) return {};
-                        // Test nominal 75% then 60% only if 75% proved beneficial.
-                        const int candidate = m_best + 1;
-                        if (candidate > 2 || m_tried[candidate]) return {};
-                        m_tried[candidate] = true; m_trial = candidate; m_before = avg; m_phase = Trial;
-                        return {m_trial, false};''','''                // Restore more accurate timing when there is spare CPU time. A bounded
-                        // probe for each incumbent/dimension avoids continuously resetting caches.
-                        if (avg.speed >= 98.5 && avg.ee < 85.0 && m_best > 0)
-                        {
-                            const std::array<int,2> recovery = {m_best / 3 > 0 ? m_best - 3 : -1,
-                                m_best % 3 > 0 ? m_best - 1 : -1};
-                            for (int candidate : recovery)
-                            {
-                                if (candidate < 0 || m_recovery_tried[m_best][candidate]) continue;
-                                m_recovery_tried[m_best][candidate] = true;
-                                m_trial = candidate; m_before = avg; m_phase = Trial; m_restoring = true;
-                                return {m_trial, false};
-                            }
-                            return {};
-                        }
-                        if (avg.speed >= 98.5 || avg.ee < 90.0) return {};
-                        // Prefer mild changes, but do not require a mild trial to win before
-                        // trying another level. Keep the other timing parameter unchanged.
-                        const std::array<int,12> order = {1,3,2,6,4,9,5,7,8,10,11,0};
-                        for (int candidate : order)
-                        {
-                            if (!TimingChoiceAllowed(candidate) || m_tried[candidate] ||
-                                (candidate % 3 != m_best % 3 && candidate / 3 != m_best / 3)) continue;
-                            m_tried[candidate] = true; m_trial = candidate; m_before = avg; m_phase = Trial; m_restoring = false;
-                            return {m_trial, false};
-                        }
-                        return {};''')
-        change(h,'const bool ee_win = guest_ok && (m_trial < m_best ?', 'const bool ee_win = guest_ok && (m_restoring ?')
-        change(h,'            m_best = m_trial;\n            return {m_best, !m_ee};',"""            m_best = m_trial;
-                    if (m_ee && m_restoring)
-                    {
-                        // A less demanding scene allowed timing restoration. Rearm
-                        // trials so a later demanding scene can underclock again.
-                        m_tried.fill(false); m_tried[m_best] = true;
-                        m_recovery_tried = {};
-                    }
-                    return {m_best, !m_ee};""")
-        change(h,'bool m_ee = false, m_recovery_tried = false;', '''bool TimingChoiceAllowed(int choice) const
-            {
-                return choice >= 0 && choice <= 11 && (m_rate || choice % 3 == 0) && (m_skip || choice / 3 == 0);
-            }
-            bool m_ee = false, m_rate = true, m_skip = false, m_restoring = false;
-            std::array<std::array<bool,12>,12> m_recovery_tried{};''')
-        change(h,'std::array<bool,4> m_tried{};', 'std::array<bool,12> m_tried{};')
-        # Existing CPU-thread callbacks continue to apply changes through normal VM settings path.
-        change('pcsx2-uwp/src/UWPHost.cpp','tuner.Start(VMManager::CrowAdaptiveChoice(), VMManager::CrowAdaptiveEEMode());','''tuner.Start(VMManager::CrowAdaptiveChoice(), VMManager::CrowAdaptiveEEMode(),
-                            VMManager::CrowAdaptiveEERateEnabled(), VMManager::CrowAdaptiveEESkipEnabled());''')
-        print('CrowPS2 V6.8 adaptive EE rate + cycle skipping patch applied')
-        PYTHON
-        git diff --check
-    - *ee_patch_7
-    - *ee_patch_1
-    - *ee_patch_2
-    - *ee_patch_3
-    - *ee_patch_4
-    - *ee_patch_5
-    - *ee_patch_6
     - name: Apply V6.17 lean Win64 IOP entry frame
       if: inputs.ee_cpu == 'slice-fast' || inputs.ee_cpu == 'dma-fast' || inputs.ee_cpu == 'full-fast' || inputs.ee_cpu == 'event-inline' || inputs.ee_cpu == 'deadline-fast' || inputs.ee_cpu == 'bundle'
       shell: bash
@@ -5017,265 +4348,6 @@ jobs:
         	s_auto_disc_boot_at = {};
         	FullscreenUI::SetCrowDiscInserting(false);''')
         PYTHON
-    - name: Add adaptive 100 percent EE speed target
-      shell: bash
-      run: |
-        python - <<'PYTHON'
-        from pathlib import Path
-
-        def edit(file, pairs):
-            path = Path(file)
-            raw = path.read_bytes()
-            eol = b"\r\n" if b"\r\n" in raw else b"\n"
-            source = raw.decode().replace("\r\n", "\n")
-            for before, after in pairs:
-                assert source.count(before) == 1, (file, before)
-                source = source.replace(before, after)
-            path.write_bytes(source.encode().replace(b"\n", eol))
-
-        edit('pcsx2/ImGui/FullscreenUI_Settings.cpp', [
-            ('\tMenuHeading("EE Timing");', '''\tMenuHeading("EE Timing");
-        	DrawToggleSetting(bsi, "Adaptive Speed Target (100%)",
-        		"Automatically tests EE rate and cycle skipping during gameplay. Set manual EE timing to default to use this mode.",
-        		"UI", "CrowAdaptiveSpeedTarget", false);'''),
-        ])
-        edit('pcsx2/VMManager.cpp', [
-            ('''    const bool enabled = si.GetIntValue("UI", "CrowProfile", 0) == 3 && !Achievements::IsHardcoreModeActive() && !GSDumpReplayer::IsReplayingDump();''',
-             '''    const bool allowed = !Achievements::IsHardcoreModeActive() && !GSDumpReplayer::IsReplayingDump();
-            const bool enabled = allowed && si.GetIntValue("UI", "CrowProfile", 0) == 3;
-            const bool speed_target = allowed && si.GetBoolValue("UI", "CrowAdaptiveSpeedTarget", false);'''),
-            ('''    s_crow_ee_rate = enabled && timing_default && si.GetBoolValue("UI", "CrowAdaptiveEE", false);
-            s_crow_ee_skip = enabled && timing_default && si.GetBoolValue("UI", "CrowAdaptiveEESkip", false);''',
-             '''    s_crow_ee_rate = timing_default && (speed_target || (enabled && si.GetBoolValue("UI", "CrowAdaptiveEE", false)));
-            s_crow_ee_skip = timing_default && (speed_target || (enabled && si.GetBoolValue("UI", "CrowAdaptiveEESkip", false)));'''),
-            ('''    s_crow_ee_mode = false;
-            if (!enabled)''', '''    s_crow_ee_mode = false;
-            if (!enabled && !ee_requested)'''),
-            ('    EmuConfig.GS.CrowAdaptiveFrameSkip = true;', '    if (enabled) EmuConfig.GS.CrowAdaptiveFrameSkip = true;'),
-            ('    const int choice = std::clamp(s_crow_override_key == s_crow_adaptive_key ? s_crow_override : saved, 0, 3);',
-             '    const int choice = enabled ? std::clamp(s_crow_override_key == s_crow_adaptive_key ? s_crow_override : saved, 0, 3) : 0;'),
-        ])
-        edit('pcsx2-uwp/src/CrowAdaptiveTuner.h', [
-            ('(m_ee ? 12 : 10)', '(m_ee ? 6 : 10)'),
-            ('m_warmup = m_ee ? 8 : 4;', 'm_warmup = 4;'),
-            ('''                // Restore more accurate timing when there is spare CPU time.''',
-             '''                // Reconsider old decisions after a sustained change in the workload.
-                        // Compare internal FPS per unit of guest time, and retain the incumbent.
-                        if (m_workload.speed <= 0.0 || std::abs(avg.speed - m_workload.speed) > 8.0 ||
-                            std::abs(avg.fps / avg.speed - m_workload.fps / m_workload.speed) > 0.04)
-                        {
-                            m_workload = avg;
-                            m_tried.fill(false);
-                            m_tried[m_best] = true;
-                            m_recovery_tried = {};
-                        }
-
-                        // Restore more accurate timing when there is spare CPU time.'''),
-            ('avg.speed >= 98.5 && avg.ee < 85.0', 'avg.speed >= 99.5 && avg.ee < 85.0'),
-            ('if (avg.speed >= 98.5 || avg.ee < 90.0) return {};',
-             'if (avg.speed >= 99.5) return {};'),
-            ('''                // Prefer mild changes, but do not require a mild trial to win before
-                        // trying another level. Keep the other timing parameter unchanged.
-                        const std::array<int,12> order = {1,3,2,6,4,9,5,7,8,10,11,0};''',
-             '''                // Try rate changes early and allow combinations even if the
-                        // individual changes failed to improve this workload.
-                        const std::array<int,12> order = {1,2,3,4,5,6,7,8,9,10,11,0};'''),
-            ('''                    if (!TimingChoiceAllowed(candidate) || m_tried[candidate] ||
-                                (candidate % 3 != m_best % 3 && candidate / 3 != m_best / 3)) continue;''',
-             '''                    if (!TimingChoiceAllowed(candidate) || m_tried[candidate]) continue;'''),
-            ('''            (m_candidate.speed >= 98.0 && m_candidate.fps >= ref_fps * 0.99) : speed_win);''',
-             '''            (m_candidate.speed >= 99.5 && m_candidate.fps >= ref_fps * 0.99) :
-                    (speed_win || (m_candidate.speed >= 99.5 && m_candidate.speed >= ref_speed + 0.5 &&
-                        m_candidate.fps >= ref_fps * 0.99)));'''),
-            ('            m_best = m_trial;','            m_best = m_trial;\n            if (m_ee) m_workload = m_candidate;'),
-            ('Sample m_sum{}, m_before{}, m_candidate{};', 'Sample m_sum{}, m_before{}, m_candidate{}, m_workload{};'),
-        ])
-        PYTHON
-    - name: Gate and diagnose adaptive EE trials
-      shell: bash
-      run: |
-        python - <<'PYTHON'
-        from pathlib import Path
-
-        def edit(name, changes):
-            p = Path(name)
-            raw = p.read_bytes()
-            eol = b"\r\n" if b"\r\n" in raw else b"\n"
-            source = raw.decode().replace("\r\n", "\n")
-            for old, new in changes:
-                assert source.count(old) == 1, (name, old)
-                source = source.replace(old, new)
-            p.write_bytes(source.encode().replace(b"\n", eol))
-
-        edit("pcsx2-uwp/src/CrowAdaptiveTuner.h", [
-            ("struct Result { int choice = -1; bool remember = false; };", """struct Result
-        {
-            int choice = -1;
-            bool remember = false;
-            const char* reason = nullptr;
-            int tested = -1;
-            Sample before{}, trial{}, after{};
-        };"""),
-            ("        const int best = m_best;", """        const int best = m_best;
-                if (m_ee && restore) m_cooldown = 2;"""),
-            ("return {restore ? best : -1, false};", """return {restore ? best : -1, false,
-                    m_ee && restore ? "interrupted or unstable window" : nullptr,
-                    restore ? m_trial : -1, m_before, m_candidate, {}};"""),
-            ("                // Reconsider old decisions", """                if (m_cooldown > 0)
-                        {
-                            --m_cooldown;
-                            return {};
-                        }
-                        // Reconsider old decisions"""),
-            ("if (avg.speed >= 99.5) return {};", """// Low EE usage during a slowdown often indicates a wait elsewhere.
-                        if (avg.speed >= 99.5 || avg.ee < 85.0) return {};"""),
-            ("m_tried[candidate] = true; m_trial = candidate; m_before = avg; m_phase = Trial; m_restoring = false;", """m_tried[candidate] = true; m_trial = candidate; m_before = avg; m_candidate = {};
-                            m_phase = Trial; m_restoring = false;"""),
-            ("m_trial = candidate; m_before = avg; m_phase = Trial; m_restoring = true;", """m_trial = candidate; m_before = avg; m_candidate = {};
-                                m_phase = Trial; m_restoring = true;"""),
-            ("return {m_best, !m_ee};\n        }\n        return {};", """return {m_best, !m_ee, m_ee ? "accepted" : nullptr, m_trial, m_before, m_candidate, avg};
-                }
-                if (m_ee)
-                {
-                    m_cooldown = 2;
-                    const char* reason = !comparable ? "baseline changed" :
-                        (!guest_ok || m_candidate.fps < ref_fps * 0.99 ? "internal FPS fell" : "speed gain too small");
-                    return {-1, false, reason, m_trial, m_before, m_candidate, avg};
-                }
-                return {};"""),
-            ("    int m_best = 0,", "    int m_cooldown = 0;\n    int m_best = 0,"),
-        ])
-        edit("pcsx2-uwp/src/UWPHost.cpp", [
-            ("        if (last && now - last > 2500)", """        const auto log_trial = [](const CrowAdaptive::Result& result) {
-                    if (!result.reason) return;
-                    Console.WriteLn(fmt::format("CrowPS2 Adaptive EE trial: rate {}, skip {}, {} | before {:.1f}% / {:.1f} FPS; "
-                        "trial {:.1f}% / {:.1f} FPS; after {:.1f}% / {:.1f} FPS (0 = unmeasured)",
-                        -(result.tested % 3), result.tested / 3, result.reason, result.before.speed, result.before.fps,
-                        result.trial.speed, result.trial.fps, result.after.speed, result.after.fps));
-                };
-                if (last && now - last > 2500)"""),
-            ("            const auto restore = tuner.Interrupt();", "            const auto restore = tuner.Interrupt();\n            log_trial(restore);"),
-            ("        const auto result = tuner.Observe(sample);", "        const auto result = tuner.Observe(sample);\n        log_trial(result);"),
-        ])
-        PYTHON
-    - name: Measure graphics presentation and optical disc waits
-      if: inputs.ee_profile == 'sample'
-      shell: bash
-      run: |
-        python - <<'PYTHON'
-        from pathlib import Path
-
-        def edit(name, before, after):
-            p = Path(name)
-            raw = p.read_bytes()
-            eol = b"\r\n" if b"\r\n" in raw else b"\n"
-            before = before.encode().replace(b"\n", eol)
-            after = after.encode().replace(b"\n", eol)
-            assert raw.count(before) == 1, (name, before)
-            p.write_bytes(raw.replace(before, after))
-
-        Path("pcsx2/CrowWaitMetrics.h").write_text('''// SPDX-License-Identifier: GPL-3.0-or-later
-        #pragma once
-
-        #if defined(WINRT_XBOX)
-        #include <atomic>
-        #include <chrono>
-        #include <cstdint>
-
-        namespace CrowWaitMetrics
-        {
-        enum Kind { GSDrain, GSQueue, VUWait, Present, DiscRead, Count };
-        struct Summary { std::uint64_t count, total_us, peak_us; };
-        struct Counter
-        {
-            std::atomic<std::uint64_t> count{}, total_us{}, peak_us{};
-
-            void Record(std::uint64_t us)
-            {
-                count.fetch_add(1, std::memory_order_relaxed);
-                total_us.fetch_add(us, std::memory_order_relaxed);
-                auto peak = peak_us.load(std::memory_order_relaxed);
-                while (peak < us && !peak_us.compare_exchange_weak(peak, us, std::memory_order_relaxed))
-                {
-                }
-            }
-
-            Summary Drain()
-            {
-                return {count.exchange(0, std::memory_order_relaxed), total_us.exchange(0, std::memory_order_relaxed),
-                    peak_us.exchange(0, std::memory_order_relaxed)};
-            }
-        };
-        inline Counter counters[Count];
-
-        class Scope
-        {
-            using Clock = std::chrono::steady_clock;
-
-        public:
-            explicit Scope(Kind kind, bool enabled = true)
-                : m_kind(kind), m_start(enabled ? Clock::now() : Clock::time_point{}) {}
-
-            ~Scope()
-            {
-                if (m_start == Clock::time_point{})
-                    return;
-                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - m_start).count();
-                if (us >= 1000)
-                    counters[m_kind].Record(static_cast<std::uint64_t>(us));
-            }
-
-        private:
-            Kind m_kind;
-            Clock::time_point m_start;
-        };
-        }
-        #define CROW_WAIT_SCOPE(...) const CrowWaitMetrics::Scope crow_wait_scope(__VA_ARGS__)
-        #else
-        #define CROW_WAIT_SCOPE(...) ((void)0)
-        #endif
-        ''')
-
-        def timed(name, statement, kind):
-            line = next(line for line in Path(name).read_text().splitlines() if line.strip() == statement)
-            indent = line[:-len(statement)]
-            edit(name, line, indent + "{\n" + indent + "\tCROW_WAIT_SCOPE(CrowWaitMetrics::" + kind + ");\n" +
-                indent + "\t" + statement + "\n" + indent + "}")
-
-        mtgs = "pcsx2/MTGS.cpp"
-        edit(mtgs, '#include "GS.h"', '#include "GS.h"\n#include "CrowWaitMetrics.h"')
-        timed(mtgs, "s_sem_Vsync.Wait();", "GSQueue")
-        timed(mtgs, "vu1Thread.semaXGkick.Wait();", "VUWait")
-        edit(mtgs, "if (!s_sem_event.WaitForEmpty())", "CROW_WAIT_SCOPE(CrowWaitMetrics::GSDrain);\n\t\tif (!s_sem_event.WaitForEmpty())")
-        edit(mtgs, "\t\tif (startP1Packs)\n\t\t{", "\t\tif (startP1Packs)\n\t\t{\n\t\t\tCROW_WAIT_SCOPE(CrowWaitMetrics::GSDrain);")
-        for backend in (11, 12):
-            name = f"pcsx2/GS/Renderers/DX{backend}/GSDevice{backend}.cpp"
-            include = '#include "GSDevice11.h"' if backend == 11 else '#include "GS/Renderers/DX12/GSDevice12.h"'
-            edit(name, include, include + '\n#include "CrowWaitMetrics.h"')
-            timed(name, "m_swap_chain->Present(sync_interval, flags);", "Present")
-
-        disc = "pcsx2/CDVD/CDVDdiscThread.cpp"
-        edit(disc, '#include "CDVDdiscReader.h"', '#include "CDVDdiscReader.h"\n#include "CrowWaitMetrics.h"')
-        edit(disc, "\tif (cached())\n\t\treturn true;\n\tstd::lock_guard<std::mutex> fill",
-            "\tif (cached())\n\t\treturn true;\n\tCROW_WAIT_SCOPE(CrowWaitMetrics::DiscRead, bytes != 0);\n\tstd::lock_guard<std::mutex> fill")
-
-        host = "pcsx2-uwp/src/UWPHost.cpp"
-        edit(host, '#include "CrowAdaptiveTuner.h"', '#include "CrowAdaptiveTuner.h"\n#include "CrowWaitMetrics.h"')
-        edit(host, "\t\ts_tracker_generation = generation;",
-            "\t\tfor (auto& counter : CrowWaitMetrics::counters) counter.Drain();\n\t\ts_tracker_generation = generation;")
-        edit(host, "\ts_line_ms = now;\n\ts_fps =", '''\tstatic constexpr const char* wait_names[] = {"GS drain", "GS frame queue", "VU1 handoff", "DXGI present", "physical disc demand"};
-        	static_assert(std::size(wait_names) == CrowWaitMetrics::Count);
-        	std::string waits;
-        	for (int kind = 0; kind < CrowWaitMetrics::Count; ++kind)
-        	{
-        		const auto sample = CrowWaitMetrics::counters[kind].Drain();
-        		waits += fmt::format("{}{}: {} calls, {:.1f} ms total, {:.1f} ms peak",
-        			waits.empty() ? "" : " | ", wait_names[kind], sample.count, sample.total_us / 1000.0, sample.peak_us / 1000.0);
-        	}
-        	Console.WriteLn(fmt::format("CrowPS2 waits >=1 ms over {:.1f}s (threads can overlap): {}", (now - s_line_ms) / 1000.0, waits));
-        	s_line_ms = now;
-        	s_fps =''')
-        PYTHON
     - name: Sample EE recompiler event exits
       if: inputs.ee_hotspots == 'on'
       shell: bash
@@ -5468,30 +4540,6 @@ jobs:
         replace('''				entry.pc, entry.hits, block->startpc, physical - block->startpc, block->size, block->x86size));''', '''				entry.pc, entry.hits, block->startpc, physical - block->startpc, block->size, block->x86size));
         			if (i < 3)
         				CrowDumpEEBlock(*block, game_crc);''')
-        path.write_bytes(source.encode().replace(b"\n", eol))
-        PYTHON
-    - name: Log effective settings and fixed-interval gameplay summaries
-      shell: bash
-      run: |
-        python - <<'PYTHON'
-        from pathlib import Path
-
-        path = Path("pcsx2-uwp/src/UWPHost.cpp")
-        raw = path.read_bytes()
-        eol = b"\r\n" if b"\r\n" in raw else b"\n"
-        source = raw.decode().replace("\r\n", "\n")
-        anchor = "void Host::OnVMStarted()\n{"
-        assert source.count(anchor) == 1
-        source = source.replace(anchor, anchor + """
-        	Console.WriteLn(fmt::format("CrowPS2 diagnostics: source {}, renderer {}, internal scale {:.2f}x, GS frame queue {}, readback mode {}, "
-        		"VSync {}, MTVU {}, thread pinning {}, EE rate {}, EE skip {}, adaptive EE active {}",
-        		static_cast<int>(CDVDsys_GetSourceType()), static_cast<int>(EmuConfig.GS.Renderer), EmuConfig.GS.UpscaleMultiplier,
-        		EmuConfig.GS.VsyncQueueSize, static_cast<int>(EmuConfig.GS.HWDownloadMode), int(EmuConfig.GS.VsyncEnable),
-        		int(EmuConfig.Speedhacks.vuThread), int(EmuConfig.EnableThreadPinning), int(EmuConfig.Speedhacks.EECycleRate),
-        		int(EmuConfig.Speedhacks.EECycleSkip), int(VMManager::CrowAdaptiveEEMode())));""")
-        anchor = "if (now - s_line_ms < (s_slow ? 10000u : 60000u))"
-        assert source.count(anchor) == 1
-        source = source.replace(anchor, "if (now - s_line_ms < 10000u)")
         path.write_bytes(source.encode().replace(b"\n", eol))
         PYTHON
     - name: Reuse EE unsigned comparison flags across empty delay slots
@@ -5861,7 +4909,7 @@ jobs:
         edit("pcsx2/x86/microVU_IR.h", allocator)
         edit("pcsx2/x86/microVU_Upper.inl", upper)
         PYTHON
-    - name: Shorten VU0 status conversions and report EE thread cycle cost
+    - name: Shorten VU0 status conversions
       shell: bash
       env:
         CROW_VU_STATUS: ${{ inputs.vu_status }}
@@ -5955,39 +5003,60 @@ jobs:
                 ("mVUallocSFLAGc(eax, gprF0, 0);", "mVUNormalizeMacroStatus();"),
             ])
 
-        edit("pcsx2/PerformanceMetrics.h", [
-            ("\tdouble GetCPUThreadAverageTime();", "\tdouble GetCPUThreadAverageTime();\n\tu64 GetCPUThreadTotalTicks();"),
-        ])
-        edit("pcsx2/PerformanceMetrics.cpp", [
-            ("double PerformanceMetrics::GetCPUThreadAverageTime()", """u64 PerformanceMetrics::GetCPUThreadTotalTicks()
-        {
-        	return s_last_cpu_time;
-        }
+        PYTHON
+        git diff --check
+    - name: Disable gameplay reports and performance controls
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
 
-        double PerformanceMetrics::GetCPUThreadAverageTime()"""),
-        ])
-        edit("pcsx2-uwp/src/UWPHost.cpp", [
-            ("	static u64 s_tracker_generation = 0;", "	static u64 s_tracker_generation = 0;\n\tstatic u64 s_ee_ticks = 0, s_vsyncs = 0;"),
-            ("""	if (!s_line_ms || s_tracker_generation != generation)
-        	{""", """	const u64 ee_ticks = PerformanceMetrics::GetCPUThreadTotalTicks();
-        	const u64 vsyncs = PerformanceMetrics::GetFrameNumber();
-        	if (!s_line_ms || s_tracker_generation != generation)
-        	{
-        		s_ee_ticks = ee_ticks;
-        		s_vsyncs = vsyncs;"""),
-            ("""	s_line_ms = now;
-        	s_fps = s_game_fps = s_ee""", """	if (s_ee_ticks && ee_ticks >= s_ee_ticks && vsyncs > s_vsyncs)
-        	{
-        		const u64 elapsed_cycles = ee_ticks - s_ee_ticks;
-        		const u64 elapsed_vsyncs = vsyncs - s_vsyncs;
-        		Console.WriteLn(fmt::format("CrowPS2 EE thread: {} host cycles / {} vertical syncs ({:.0f} cycles per vertical sync)",
-        			elapsed_cycles, elapsed_vsyncs, double(elapsed_cycles) / double(elapsed_vsyncs)));
-        	}
-        	s_ee_ticks = ee_ticks;
-        	s_vsyncs = vsyncs;
-        	s_line_ms = now;
-        	s_fps = s_game_fps = s_ee"""),
-        ])
+        def edit(file, transform):
+            path = Path(file)
+            raw = path.read_bytes()
+            eol = b'\r\n' if b'\r\n' in raw else b'\n'
+            source = transform(raw.decode().replace('\r\n', '\n'))
+            path.write_bytes(source.encode().replace(b'\n', eol))
+
+        def replace(source, old, new=''):
+            assert source.count(old) == 1, (old, source.count(old))
+            return source.replace(old, new, 1)
+
+        def host(source):
+            start = source.index('// Game Vault tracker')
+            end = source.index('void Host::OnPerformanceMetricsUpdated()', start)
+            source = source[:start] + source[end:]
+            source = replace(source, '\tif (VMManager::GetState() == VMState::Running)\n\t\tGvTracker();\n')
+            assert 'GvTracker' not in source and 'CrowAdaptiveSample' not in source
+            return source
+
+        def settings(source):
+            start = source.index('// CrowPS2 shares these actions between the home settings and the pause menu.')
+            end = source.index('void FullscreenUI::DrawInterfaceSettingsPage()', start)
+            source = source[:start] + source[end:]
+            source = replace(source, '\tDrawCrowProfileAndMetrics(bsi);\n')
+            return source.replace(' Profiles reset this option.', '')
+
+        def ui(source):
+            source = replace(source, '\tCrowInitializeSettings();\n')
+            return replace(source, '\t\t{\n\t\t\tauto lock = Host::GetSettingsLock();\n\t\t\tDrawCrowProfileAndMetrics(GetEditingSettingsInterface(false));\n\t\t}\n')
+
+        def config(source):
+            # Apply this after deserialization so saved global or game settings
+            # cannot reactivate the performance overlay on Xbox.
+            keys = ('Speed', 'FPS', 'VPS', 'Resolution', 'HardwareInfo', 'GSStats',
+                    'CPU', 'GPU', 'GPUDebug', 'GPUStats', 'FrameTimes')
+            anchor = '\tSettingsWrapBitBool(OsdShowHardwareInfo);\n'
+            off = ''.join(f'\tOsdShow{key} = false;\n' for key in keys)
+            return replace(source, anchor, anchor + '#if defined(WINRT_XBOX)\n' + off + '#endif\n')
+
+        edit('pcsx2-uwp/src/UWPHost.cpp', host)
+        edit('pcsx2/ImGui/FullscreenUI_Settings.cpp', settings)
+        edit('pcsx2/ImGui/FullscreenUI.cpp', ui)
+        edit('pcsx2/ImGui/FullscreenUI_Internal.h', lambda source: replace(
+            source, '#if defined(WINRT_XBOX)\n\tvoid CrowInitializeSettings();\n'
+                    '\tvoid DrawCrowProfileAndMetrics(SettingsInterface* bsi);\n#endif\n'))
+        edit('pcsx2/Pcsx2Config.cpp', config)
         PYTHON
         git diff --check
     - name: Compact EE linked-block cycle accounting
@@ -6189,11 +5258,11 @@ jobs:
           bin/pcsx2-uwp*.exe
           bin/pcsx2-uwp*.pdb
         if-no-files-found: warn
-    - name: Verify and collect the 1.0.18.0 x64 install files
+    - name: Verify and collect the 1.0.19.0 x64 install files
       shell: powershell
       run: |
         $ErrorActionPreference = 'Stop'
-        $version = '1.0.18.0'
+        $version = '1.0.19.0'
         $bundleName = "pcsx2-uwp_${version}_x64"
         $bundles = @(Get-ChildItem SSE4-AppPackages -Recurse -File | Where-Object {
             $_.BaseName -eq $bundleName -and $_.Extension -in '.msixbundle', '.appxbundle'
@@ -6216,15 +5285,15 @@ jobs:
         } finally {
             $archive.Dispose()
         }
-        $kit = 'CrowPS2-Install-1.0.18.0'
+        $kit = 'CrowPS2-Install-1.0.19.0'
         $dep = Join-Path $bundle.DirectoryName 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx'
         New-Item -ItemType Directory -Force (Join-Path $kit 'Dependencies/x64') | Out-Null
         Copy-Item $bundle.FullName (Join-Path $kit $bundle.Name)
         Copy-Item 'SSE4-AppPackages/CrowPS2-V610-LocalTest.cer' (Join-Path $kit "$bundleName.cer")
         Copy-Item $dep (Join-Path $kit 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx')
-    - name: Upload 1.0.18.0 x64 install files
+    - name: Upload 1.0.19.0 x64 install files
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-1.0.18.0-x64-install-${{ github.run_id }}
-        path: CrowPS2-Install-1.0.18.0/
+        name: CrowPS2-1.0.19.0-x64-install-${{ github.run_id }}
+        path: CrowPS2-Install-1.0.19.0/
         if-no-files-found: error
