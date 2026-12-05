@@ -1,4 +1,4 @@
-name: Build CrowPS2 1.0.13.4 PSX Native (based on known-good 1.0.13.3)
+name: Build CrowPS2 1.0.13.5 PCSX-ReARMed (based on 1.0.13.4)
 on:
   workflow_dispatch:
     inputs:
@@ -2555,7 +2555,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.13.4"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.13.5"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -6090,7 +6090,7 @@ jobs:
       with:
         path: deps
         key: uwp-sse4-windows-2022-${{ hashFiles('.github/workflows/scripts/uwp/build-dependencies-uwp.bat', '.github/workflows/scripts/common/*.patch') }}
-    - name: Boot detected PS1 discs with CrowPS2 built-in PS1 mode
+    - name: Route detected PS1 discs to PCSX-ReARMed
       shell: bash
       run: |
         python - <<'PYTHON'
@@ -6099,19 +6099,177 @@ jobs:
         p = Path('pcsx2-uwp/src/UWPHost.cpp')
         data = p.read_bytes()
         old = b'Host::ReportErrorAsync("PS1 disc detected", "Streaming this disc to SwanStation is not available in this build.");'
-        new = b'VMBootParameters params;\n\t\t\tparams.filename = "disc:";\n\t\t\tparams.source_type = CDVD_SourceType::Disc;\n\t\t\tthread.startVM(std::move(params));'
+        new = b'if (!PsxRearmedHost::StartDisc()) Host::ReportErrorAsync("PS1 startup failed", "PCSX-ReARMed could not read or start the PS1 disc.");'
         assert data.count(old) == 1, f'Expected one PS1 detection message, found {data.count(old)}'
         p.write_bytes(data.replace(old, new))
+        data = p.read_bytes()
+        include = b'#include "PsxRearmedHost.h"'
+        if include not in data:
+            anchor = b'#include "UWPUtils.h"'
+            assert data.count(anchor) == 1
+            data = data.replace(anchor, anchor + b'\n' + include)
+        p.write_bytes(data)
         PYTHON
         git diff --check
         python - <<'PYTHON'
         from pathlib import Path
         data = Path('pcsx2-uwp/src/UWPHost.cpp').read_bytes()
-        assert b'params.source_type = CDVD_SourceType::Disc;' in data
-        assert b'thread.startVM(std::move(params));' in data
+        assert b'PsxRearmedHost::StartDisc()' in data
         assert b'Streaming this disc to SwanStation is not available' not in data
-        print('Verified PS1 discs route to CrowPS2 built-in PS1 mode.')
+        print('Verified detected PS1 discs route to PCSX-ReARMed.')
         PYTHON
+    - name: Checkout pinned PCSX-ReARMed source
+      uses: actions/checkout@v5
+      with:
+        repository: libretro/pcsx_rearmed
+        ref: 921faa093e588c892d702b96419af2196f3d08dc
+        path: pcsx-rearmed
+        submodules: recursive
+        persist-credentials: false
+    - name: Set up MSYS2 for PCSX-ReARMed
+      uses: msys2/setup-msys2@v2
+      with:
+        msystem: MINGW64
+        update: true
+        install: make mingw-w64-x86_64-gcc mingw-w64-x86_64-zlib
+    - name: Build the PCSX-ReARMed x64 core
+      shell: msys2 {0}
+      run: |
+        cd pcsx-rearmed
+        make -f Makefile.libretro platform=win ARCH=x86_64 DYNAREC=lightrec HAVE_CHD=0 HAVE_PHYSICAL_CDROM=0 USE_LIBRETRO_VFS=0 USE_ASYNC_CDROM=0 USE_ASYNC_GPU=0 USE_ASYNC_SPU=0 -j2
+        test -f pcsx_rearmed_libretro.dll
+        mkdir -p ../pcsx2-uwp/resources
+        cp pcsx_rearmed_libretro.dll ../pcsx2-uwp/resources/
+        cp deps/libretro-common/include/libretro.h ../pcsx2-uwp/src/libretro.h
+    - name: Add the in-app PCSX-ReARMed host
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        from pathlib import Path
+        import base64, zlib
+        source = base64.b64decode(
+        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
+        )
+        header = base64.b64decode(
+        eNpNUNFKw0AQfO59xUJfUjCp4lsUQSzWQoWQKPStXO4m7cHlLuxdqkX8d88WtG87w+zM7M7n1FSLTb42Ci4gX2m4aDoDLmlZrfPb
+        4jr3nFsZwWI6sNz1krxTEGJqnLKjBt2HyMbtHoRwskcYpAJV4bOG5B76xYcovsRknpKi5Bgo7kHt6LSFpuqp2eQ1HuvXBKxpGZE9
+        Kc+gzjNJqpobMr3coaC3tHcaSTp9MsQBfKTOWBCjAyMV09QeyaQYNYLCHogkk1uIaVGTcbT2StpUJaYIwyEWYtJ6b8/tshB1WZ4P
+        OodtBxn3V3TJt8aHrTYMFT0fZ3eXBgsTVPZLHbzRifJD9idYhXp0Ljn8CxYsPxKidMyySZ9hSH1FHfuenkdrg2LAva/KsobT4GxW
+        iG/xAzxzkcY=
+        )
+        Path('pcsx2-uwp/src/PsxRearmedHost.cpp').write_bytes(zlib.decompress(source))
+        Path('pcsx2-uwp/src/PsxRearmedHost.h').write_bytes(zlib.decompress(header))
+        project = Path('pcsx2-uwp/pcsx2-uwp.vcxproj')
+        data = project.read_text(encoding='utf-8')
+        data = data.replace('    <ClInclude Include="src\\UWPUtils.h" />', '    <ClInclude Include="src\\UWPUtils.h" />\n    <ClInclude Include="src\\PsxRearmedHost.h" />\n    <ClInclude Include="src\\libretro.h" />')
+        data = data.replace('    <ClCompile Include="src\\GameVaultHost.cpp" />', '    <ClCompile Include="src\\GameVaultHost.cpp" />\n    <ClCompile Include="src\\PsxRearmedHost.cpp" />')
+        assert 'src\\PsxRearmedHost.cpp' in data and 'src\\PsxRearmedHost.h' in data
+        project.write_text(data, encoding='utf-8')
+        host = Path('pcsx2-uwp/src/UWPHost.cpp')
+        data = host.read_bytes()
+        anchor = b'\tsetFullscreen(fullscreen);\n\n\tauto hardcore_disable_callback'
+        replacement = b'\tsetFullscreen(fullscreen);\n\n\tconst auto ext = Path::GetExtension(boot_params.filename);\n\tif (StringUtil::EndsWithNoCase(ext, "cue") || StringUtil::EndsWithNoCase(ext, "bin") || StringUtil::EndsWithNoCase(ext, "pbp") || StringUtil::EndsWithNoCase(ext, "chd"))\n\t{\n\t\tif (!PsxRearmedHost::Start(boot_params.filename, {})) Host::ReportErrorAsync("PS1 startup failed", "PCSX-ReARMed could not start this image.");\n\t\treturn;\n\t}\n\n\tauto hardcore_disable_callback'
+        assert data.count(anchor) == 1, f'PS1 image route anchor count: {data.count(anchor)}'
+        data = data.replace(anchor, replacement)
+        if b'#include "PsxRearmedHost.h"' not in data:
+            anchor = b'#include "UWPUtils.h"'
+            assert data.count(anchor) == 1
+            data = data.replace(anchor, anchor + b'\n#include "PsxRearmedHost.h"')
+        host.write_bytes(data)
+        PYTHON
+        git diff --check
     - name: Build and sign SSE4 package
       shell: powershell
       env:
@@ -6192,11 +6350,11 @@ jobs:
           bin/pcsx2-uwp*.exe
           bin/pcsx2-uwp*.pdb
         if-no-files-found: warn
-    - name: Verify and collect the 1.0.13.4 x64 install files
+    - name: Verify and collect the 1.0.13.5 x64 install files
       shell: powershell
       run: |
         $ErrorActionPreference = 'Stop'
-        $version = '1.0.13.4'
+        $version = '1.0.13.5'
         $bundleName = "pcsx2-uwp_${version}_x64"
         $bundles = @(Get-ChildItem SSE4-AppPackages -Recurse -File | Where-Object {
             $_.BaseName -eq $bundleName -and $_.Extension -in '.msixbundle', '.appxbundle'
@@ -6219,15 +6377,15 @@ jobs:
         } finally {
             $archive.Dispose()
         }
-        $kit = 'CrowPS2-Install-1.0.13.4'
+        $kit = 'CrowPS2-Install-1.0.13.5'
         $dep = Join-Path $bundle.DirectoryName 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx'
         New-Item -ItemType Directory -Force (Join-Path $kit 'Dependencies/x64') | Out-Null
         Copy-Item $bundle.FullName (Join-Path $kit $bundle.Name)
         Copy-Item 'SSE4-AppPackages/CrowPS2-V610-LocalTest.cer' (Join-Path $kit "$bundleName.cer")
         Copy-Item $dep (Join-Path $kit 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx')
-    - name: Upload 1.0.13.4 x64 install files
+    - name: Upload 1.0.13.5 x64 install files
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-1.0.13.4-x64-install-${{ github.run_id }}
-        path: CrowPS2-Install-1.0.13.4/
+        name: CrowPS2-1.0.13.5-x64-install-${{ github.run_id }}
+        path: CrowPS2-Install-1.0.13.5/
         if-no-files-found: error
