@@ -6253,7 +6253,29 @@ jobs:
         "OodtBxn3V3TJt8aHrTYMFT0fZ3eXBgsTVPZLHbzRifJD9idYhXp0Ljn8CxYsPxKidMyySZ9hSH1FHfuenkdrg2LAva/KsobT4GxW"
         "iG/xAzxzkcY="
         )
-        Path('pcsx2-uwp/src/PsxRearmedHost.cpp').write_bytes(zlib.decompress(source))
+        source_text = zlib.decompress(source).decode('utf-8')
+        def replace_once(text, old, new, label):
+            count = text.count(old)
+            if count != 1:
+                raise RuntimeError(f'{label}: expected one source anchor, found {count}')
+            return text.replace(old, new, 1)
+
+        source_text = replace_once(
+            source_text,
+            '#include <winrt/Windows.Gaming.Input.h>',
+            '#include <winrt/Windows.Foundation.Collections.h>\n#include <winrt/Windows.Gaming.Input.h>',
+            'WinRT collections include')
+        source_text = replace_once(
+            source_text,
+            'return (b & button) != B::None ? 1 : 0;',
+            'return (static_cast<unsigned>(b) & static_cast<unsigned>(button)) != 0 ? 1 : 0;',
+            'gamepad button flags')
+        source_text = replace_once(
+            source_text,
+            'r->system_dir = Host::GetBaseStringSettingValue("Folders", "Bios", UWP::GetLocalFolder() + "\\\\bios");',
+            'const std::string default_system_dir = UWP::GetLocalFolder() + "\\\\bios";\nr->system_dir = Host::GetBaseStringSettingValue("Folders", "Bios", default_system_dir.c_str());',
+            'default BIOS directory')
+        Path('pcsx2-uwp/src/PsxRearmedHost.cpp').write_text(source_text, encoding='utf-8')
         Path('pcsx2-uwp/src/PsxRearmedHost.h').write_bytes(zlib.decompress(header))
         project = Path('pcsx2-uwp/pcsx2-uwp.vcxproj')
         data = project.read_text(encoding='utf-8')
