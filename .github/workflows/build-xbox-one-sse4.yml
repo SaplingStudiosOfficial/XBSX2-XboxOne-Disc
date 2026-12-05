@@ -1,102 +1,96 @@
-name: Build CrowPS2 1.0.17.0 Naruto deep diagnostics
+name: Build CrowPS2 1.0.18.0 Naruto performance bundle
 on:
   workflow_dispatch:
     inputs:
       compiler:
         description: 'Clang core only, Jaguar scheduling or generic control; msvc is the V6.1 fallback'
         type: choice
-        options: [clang-jaguar, clang-generic, msvc]
+        options: [clang-jaguar]
         default: clang-jaguar
       cpu_tuning:
         description: 'Compiler target tuning (AMD64 recommended for test; blend for comparison)'
         type: choice
-        options:
-          - AMD64
-          - blend
+        options: [AMD64]
         default: AMD64
       code_layout:
         description: 'Compiler optimization preference: speed (baseline) or size (instruction-cache experiment)'
         type: choice
-        options:
-          - speed
-          - size
+        options: [speed]
         default: speed
       gta_draw_buffering:
         description: 'Experimental GTA San Andreas draw buffering (may cause visual glitches; compare separately)'
         type: choice
-        options:
-          - "off"
-          - "on"
+        options: ["off"]
         default: "off"
       disc_prefetch:
         description: 'Adaptive DVD read-ahead or V2 fixed read-ahead'
         type: choice
-        options: [adaptive, fixed]
+        options: [adaptive]
         default: adaptive
       dx12_upload:
         description: 'DX12 constant buffer placement; auto recommended, direct experimental'
         type: choice
-        options: [auto, direct]
+        options: [auto]
         default: auto
       ipu_cpu:
         description: 'IPU decoder: SIMD (experimental CPU optimization) or scalar (V4.1 baseline)'
         type: choice
-        options: [simd, scalar]
+        options: [simd]
         default: simd
       ee_shorter_execution:
         description: 'Compact immediate arithmetic and combine vector guard checks'
         type: choice
-        options: ["on", "off"]
+        options: ["on"]
         default: "on"
       ee_vector_guard:
         description: 'Compare EE code snapshots in 16-byte groups on eligible blocks'
         type: choice
-        options: ["on", "off"]
+        options: ["on"]
         default: "on"
       ee_compare_branch:
         description: 'Reuse SLTU flags for eligible branches, or disable for a control build'
         type: choice
-        options: ["on", "off"]
+        options: ["on"]
         default: "on"
       vu_status:
         description: 'Compact VU0 status flag conversions, or use the previous path as the control'
         type: choice
-        options: [lookup, stock]
+        options: [lookup]
         default: lookup
       ee_hotspots:
         description: 'EE hot-block samples and bounded guest/x64 block dumps; diagnostic build only'
         type: choice
-        options: ["on", "off"]
-        default: "on"
+        options: ["off"]
+        default: "off"
       ee_profile:
         description: 'Sample EE, IOP, VU0/VU1, GS, transfer, and wait timings in log; diagnostic build only'
         type: choice
-        options: ["off", sample]
-        default: sample
+        options: ["off"]
+        default: "off"
       cpu_pipeline:
         description: 'CPU graphics pipeline: GIF batching and VIF cache (stock for comparison)'
         type: choice
-        options: [batched, stock]
+        options: [batched]
         default: batched
       gs_cpu:
         description: 'GS CPU optimization: packed fixed-point vertex trace and in-place transfer tracking; stock is the control'
         type: choice
-        options: [packed, stock]
+        options: [packed]
         default: packed
       ee_cpu:
         description: "bundle adds direct IOP RAM loads to deadline-fast; deadline-fast is the v6.21 control"
         type: choice
-        options: [bundle, deadline-fast, event-inline, full-fast, dma-fast, slice-fast, event-fast, optimized, stock]
+        options: [bundle]
         default: bundle
       iop_schedule:
         description: 'Bounded IOP slice size in guest EE cycles; 1536 reduces handoffs, with deadline/SIF checks retained.'
         type: choice
-        options: [exact, '256', '512', '1024', '1536']
+        options: ['1536']
         default: '1536'
       ee_jit:
         description: 'ee-fast adds jump writeback elision and compact SLTI/SLTIU to V6.13; delay-link = V6.13 control'
         type: choice
-        options: [ee-fast, delay-link, link-logic, link, cache-logic, cache, memory-logic, memory, compact-logic, repaired, compact-imm, stock]
+        options: [ee-fast]
         default: ee-fast
 permissions:
   contents: read
@@ -1121,6 +1115,11 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     steps:
+    - name: Record fixed optimization bundle
+      shell: bash
+      run: |
+        echo "CrowPS2 1.0.18.0 Naruto performance bundle" >> "$GITHUB_STEP_SUMMARY"
+        echo "EE JIT: ee-fast; EE event/DMA: bundle; GS CPU: packed; graphics pipeline: batched; VU status: lookup; IOP slice: 1536 cycles; deep profiling: off" >> "$GITHUB_STEP_SUMMARY"
     - name: Checkout exact Game Vault source revision
       uses: actions/checkout@v5
       with:
@@ -2543,7 +2542,7 @@ jobs:
             change(host,f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", true);',f's_base_settings_interface->SetBoolValue("EmuCore/GS", "{key}", false);')
         # App tile name stays CrowPS2, while the boot/splash branding uses a circular raven logo with a PSX2 wordmark.
         change('pcsx2-uwp/Package.appxmanifest', 'ShortName="XBSX2"', 'ShortName="CrowPS2"')
-        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.17.0"')
+        change('pcsx2-uwp/Package.appxmanifest', 'Version="2.0.9.23"', 'Version="1.0.18.0"')
         import base64, io
         from PIL import Image, ImageDraw, ImageOps, ImageFont, ImageFilter
         
@@ -6163,11 +6162,11 @@ jobs:
           bin/pcsx2-uwp*.exe
           bin/pcsx2-uwp*.pdb
         if-no-files-found: warn
-    - name: Verify and collect the 1.0.17.0 x64 install files
+    - name: Verify and collect the 1.0.18.0 x64 install files
       shell: powershell
       run: |
         $ErrorActionPreference = 'Stop'
-        $version = '1.0.17.0'
+        $version = '1.0.18.0'
         $bundleName = "pcsx2-uwp_${version}_x64"
         $bundles = @(Get-ChildItem SSE4-AppPackages -Recurse -File | Where-Object {
             $_.BaseName -eq $bundleName -and $_.Extension -in '.msixbundle', '.appxbundle'
@@ -6190,15 +6189,15 @@ jobs:
         } finally {
             $archive.Dispose()
         }
-        $kit = 'CrowPS2-Install-1.0.17.0'
+        $kit = 'CrowPS2-Install-1.0.18.0'
         $dep = Join-Path $bundle.DirectoryName 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx'
         New-Item -ItemType Directory -Force (Join-Path $kit 'Dependencies/x64') | Out-Null
         Copy-Item $bundle.FullName (Join-Path $kit $bundle.Name)
         Copy-Item 'SSE4-AppPackages/CrowPS2-V610-LocalTest.cer' (Join-Path $kit "$bundleName.cer")
         Copy-Item $dep (Join-Path $kit 'Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx')
-    - name: Upload 1.0.17.0 x64 install files
+    - name: Upload 1.0.18.0 x64 install files
       uses: actions/upload-artifact@v4
       with:
-        name: CrowPS2-1.0.17.0-x64-install-${{ github.run_id }}
-        path: CrowPS2-Install-1.0.17.0/
+        name: CrowPS2-1.0.18.0-x64-install-${{ github.run_id }}
+        path: CrowPS2-Install-1.0.18.0/
         if-no-files-found: error
