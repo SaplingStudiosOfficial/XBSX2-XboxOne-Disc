@@ -105,6 +105,24 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+    - name: Checkout workflow helper scripts
+      uses: actions/checkout@v5
+      with:
+        ref: ${{ github.sha }}
+        path: crow-workflow-src
+        persist-credentials: false
+    - name: Preserve workflow helper scripts outside the source checkout
+      shell: bash
+      run: |
+        if command -v cygpath >/dev/null 2>&1; then
+          runner_temp="$(cygpath -u "$RUNNER_TEMP")"
+          workspace="$(cygpath -u "$GITHUB_WORKSPACE")"
+        else
+          runner_temp="$RUNNER_TEMP"
+          workspace="$GITHUB_WORKSPACE"
+        fi
+        mkdir -p "$runner_temp/crowps2-workflow/steps"
+        cp -R "$workspace/crow-workflow-src/.github/scripts/steps/." "$runner_temp/crowps2-workflow/steps/"
     - name: Checkout exact Game Vault source revision
       uses: actions/checkout@v5
       with:
@@ -116,29 +134,29 @@ jobs:
       shell: bash
       env:
         CROW_EE_JIT: ${{ inputs.ee_jit }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-0119-repair-extended-register-addressing-and-optional.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-0119-repair-extended-register-addressing-and-optional.sh"
     - &ee_patch_1
       name: Apply V6.10 EE memory address fusion
       shell: bash
       env:
         CROW_EE_JIT: ${{ inputs.ee_jit }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-0220-apply-v6-10-ee-memory-address-fusion.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-0220-apply-v6-10-ee-memory-address-fusion.sh"
     - &ee_patch_2
       name: Apply V6.11 EE register-cache eviction policy
       shell: bash
       env:
         CROW_EE_JIT: ${{ inputs.ee_jit }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-0291-apply-v6-11-ee-register-cache-eviction-policy.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-0291-apply-v6-11-ee-register-cache-eviction-policy.sh"
     - name: Test V6.11 actual allocator selection with mock register state
       shell: bash
       if: inputs.ee_jit == 'cache' || inputs.ee_jit == 'cache-logic' || inputs.ee_jit == 'link-logic' || inputs.ee_jit == 'delay-link' || inputs.ee_jit == 'ee-fast'
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-0382-test-v6-11-actual-allocator-selection-with-mock-.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-0382-test-v6-11-actual-allocator-selection-with-mock-.sh"
     - &ee_patch_3
       name: Apply V6.12 EE known-target block linking
       shell: bash
       env:
         CROW_EE_JIT: ${{ inputs.ee_jit }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-0464-apply-v6-12-ee-known-target-block-linking.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-0464-apply-v6-12-ee-known-target-block-linking.sh"
     - &ee_patch_4
       name: Apply V6.13 EE unswapped delay-slot linking
       shell: bash
@@ -198,7 +216,7 @@ jobs:
       shell: bash
       env:
         CROW_EE_JIT: ${{ inputs.ee_jit }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-0588-apply-v6-14-ee-jump-writeback-elision.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-0588-apply-v6-14-ee-jump-writeback-elision.sh"
     - &ee_patch_6
       name: Compact EE immediate comparisons
       shell: bash
@@ -263,19 +281,19 @@ jobs:
     - name: Test JR and JALR delay-slot target capture and writeback allocation
       if: inputs.ee_jit == 'delay-link' || inputs.ee_jit == 'ee-fast'
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-0734-test-jr-and-jalr-delay-slot-target-capture-and-w.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-0734-test-jr-and-jalr-delay-slot-target-capture-and-w.sh"
     - name: Test V6.12 native branch event and link lifecycle
       shell: bash
       if: inputs.ee_jit == 'link' || inputs.ee_jit == 'link-logic' || inputs.ee_jit == 'delay-link' || inputs.ee_jit == 'ee-fast'
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-0833-test-v6-12-native-branch-event-and-link-lifecycl.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-0833-test-v6-12-native-branch-event-and-link-lifecycl.sh"
     - name: Execute generated SSE4-baseline x64 machine code
       if: inputs.ee_jit != 'stock'
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-0925-execute-generated-sse4-baseline-x64-machine-code.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-0925-execute-generated-sse4-baseline-x64-machine-code.sh"
     - name: Execute V6.10 guest-address and guarded memory tests
       if: inputs.ee_jit == 'memory' || inputs.ee_jit == 'memory-logic' || inputs.ee_jit == 'cache-logic' || inputs.ee_jit == 'link-logic' || inputs.ee_jit == 'delay-link' || inputs.ee_jit == 'ee-fast'
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-1034-execute-v6-10-guest-address-and-guarded-memory-t.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-1034-execute-v6-10-guest-address-and-guarded-memory-t.sh"
     - name: Stock emitter control notice
       if: inputs.ee_jit == 'stock'
       run: echo 'Stock control selected; known extended-address regression tests intentionally skipped.'
@@ -284,6 +302,24 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     steps:
+    - name: Checkout workflow helper scripts
+      uses: actions/checkout@v5
+      with:
+        ref: ${{ github.sha }}
+        path: crow-workflow-src
+        persist-credentials: false
+    - name: Preserve workflow helper scripts outside the source checkout
+      shell: bash
+      run: |
+        if command -v cygpath >/dev/null 2>&1; then
+          runner_temp="$(cygpath -u "$RUNNER_TEMP")"
+          workspace="$(cygpath -u "$GITHUB_WORKSPACE")"
+        else
+          runner_temp="$RUNNER_TEMP"
+          workspace="$GITHUB_WORKSPACE"
+        fi
+        mkdir -p "$runner_temp/crowps2-workflow/steps"
+        cp -R "$workspace/crow-workflow-src/.github/scripts/steps/." "$runner_temp/crowps2-workflow/steps/"
     - name: Checkout exact Game Vault source revision
       uses: actions/checkout@v5
       with:
@@ -298,7 +334,7 @@ jobs:
       uses: NuGet/setup-nuget@v2
     - name: Apply experimental menu and identity patch
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-1138-apply-experimental-menu-and-identity-patch.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-1138-apply-experimental-menu-and-identity-patch.sh"
     - name: Disable experimental startup file redirection (diagnostic)
       shell: bash
       run: |
@@ -314,7 +350,7 @@ jobs:
         git diff -- pcsx2-uwp/src/main.cpp
     - name: Apply V4 physical-disc performance patch
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-1213-apply-v4-physical-disc-performance-patch.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-1213-apply-v4-physical-disc-performance-patch.sh"
     - name: Raise Xbox raw-disc transfer size with adaptive fallback
       shell: bash
       run: |
@@ -373,15 +409,15 @@ jobs:
       shell: bash
       env:
         CPU_TUNING: ${{ inputs.cpu_tuning }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-1490-apply-v5-cpu-graphics-and-disc-performance-chang.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-1490-apply-v5-cpu-graphics-and-disc-performance-chang.sh"
     - name: Add idle-only PS2 disc auto-boot
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-1666-add-idle-only-ps2-disc-auto-boot.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-1666-add-idle-only-ps2-disc-auto-boot.sh"
     - name: Apply V6 CPU scheduling and global performance presets
       shell: bash
       env:
         CODE_LAYOUT: ${{ inputs.code_layout }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-1987-apply-v6-cpu-scheduling-and-global-performance-p.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-1987-apply-v6-cpu-scheduling-and-global-performance-p.sh"
     - name: Install Pillow for CrowPS2 branding assets
       shell: bash
       run: |
@@ -442,7 +478,7 @@ jobs:
         CROW_BRAND
     - name: Apply CrowPS2 disc-first user interface
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-2288-apply-crowps2-disc-first-user-interface.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-2288-apply-crowps2-disc-first-user-interface.sh"
     - name: Improve performance diagnostic logging
       shell: bash
       run: |
@@ -494,53 +530,53 @@ jobs:
       env:
         DISC_PREFETCH: ${{ inputs.disc_prefetch }}
         DX12_UPLOAD: ${{ inputs.dx12_upload }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-2750-apply-crowps2-v3-1-engine-and-performance-experi.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-2750-apply-crowps2-v3-1-engine-and-performance-experi.sh"
     - name: Add adaptive frame presentation skipping
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-2913-add-adaptive-frame-presentation-skipping.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-2913-add-adaptive-frame-presentation-skipping.sh"
     - name: Add CrowPS2 V4 adaptive performance calibration
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-3132-add-crowps2-v4-adaptive-performance-calibration.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-3132-add-crowps2-v4-adaptive-performance-calibration.sh"
     - name: Add CrowPS2 V4.1 automatic BIOS discovery
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-3322-add-crowps2-v4-1-automatic-bios-discovery.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-3322-add-crowps2-v4-1-automatic-bios-discovery.sh"
     - name: Apply CrowPS2 V5 Jaguar CPU and optional EE profiling
       shell: bash
       env:
         IPU_CPU: ${{ inputs.ipu_cpu }}
         EE_PROFILE: ${{ inputs.ee_profile }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-3539-apply-crowps2-v5-jaguar-cpu-and-optional-ee-prof.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-3539-apply-crowps2-v5-jaguar-cpu-and-optional-ee-prof.sh"
     - name: Apply GIF batching and VIF cache options
       shell: bash
       env:
         CROW_PIPELINE: ${{ inputs.cpu_pipeline }}
         CROW_PROFILE: ${{ inputs.ee_profile }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-3696-apply-gif-batching-and-vif-cache-options.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-3696-apply-gif-batching-and-vif-cache-options.sh"
     - name: Apply V6.5 GS CPU optimization (no JIT changes)
       shell: bash
       env:
         CROW_GS_CPU: ${{ inputs.gs_cpu }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-3819-apply-v6-5-gs-cpu-optimization-no-jit-changes.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-3819-apply-v6-5-gs-cpu-optimization-no-jit-changes.sh"
     - name: Apply V6.6 EE CPU optimization (stock JIT retained)
       shell: bash
       env:
         CROW_EE_CPU: ${{ inputs.ee_cpu }}
         IPU_CPU: ${{ inputs.ipu_cpu }}
         EE_PROFILE: ${{ inputs.ee_profile }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-3887-apply-v6-6-ee-cpu-optimization-stock-jit-retaine.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-3887-apply-v6-6-ee-cpu-optimization-stock-jit-retaine.sh"
     - name: Apply V6.15 EE and IOP event fast paths
       if: inputs.ee_cpu == 'event-fast' || inputs.ee_cpu == 'slice-fast' || inputs.ee_cpu == 'dma-fast' || inputs.ee_cpu == 'full-fast' || inputs.ee_cpu == 'event-inline' || inputs.ee_cpu == 'deadline-fast' || inputs.ee_cpu == 'bundle'
       shell: bash
       env:
         EE_PROFILE: ${{ inputs.ee_profile }}
         EE_CPU: ${{ inputs.ee_cpu }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-3948-apply-v6-15-ee-and-iop-event-fast-paths.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-3948-apply-v6-15-ee-and-iop-event-fast-paths.sh"
     - name: Add opt-in adaptive EE cycle rate trials
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-4076-add-opt-in-adaptive-ee-cycle-rate-trials.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-4076-add-opt-in-adaptive-ee-cycle-rate-trials.sh"
     - name: Add V6.8 adaptive EE cycle skipping and combined timing trials
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-4179-add-v6-8-adaptive-ee-cycle-skipping-and-combined.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-4179-add-v6-8-adaptive-ee-cycle-skipping-and-combined.sh"
     - *ee_patch_7
     - *ee_patch_1
     - *ee_patch_2
@@ -553,15 +589,15 @@ jobs:
       shell: bash
       env:
         EE_CPU: ${{ inputs.ee_cpu }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-4339-apply-v6-17-lean-win64-iop-entry-frame.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-4339-apply-v6-17-lean-win64-iop-entry-frame.sh"
     - name: Inline idle IOP scheduling and skip idle VU calls
       if: inputs.ee_cpu == 'event-inline' || inputs.ee_cpu == 'deadline-fast' || inputs.ee_cpu == 'bundle'
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-4414-inline-idle-iop-scheduling-and-skip-idle-vu-call.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-4414-inline-idle-iop-scheduling-and-skip-idle-vu-call.sh"
     - name: Cache future EE DMA deadlines
       if: inputs.ee_cpu == 'deadline-fast' || inputs.ee_cpu == 'bundle'
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-4490-cache-future-ee-dma-deadlines.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-4490-cache-future-ee-dma-deadlines.sh"
     - name: Specialize statically addressed IOP RAM loads
       if: inputs.ee_cpu == 'bundle'
       shell: bash
@@ -626,7 +662,7 @@ jobs:
       env:
         CROW_HAIL_BUDGET: ${{ inputs.iop_schedule }}
         EE_PROFILE: ${{ inputs.ee_profile }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-4645-add-bounded-iop-slice-coalescing.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-4645-add-bounded-iop-slice-coalescing.sh"
     - name: Restore manual EE timing in Xbox Options
       shell: bash
       run: |
@@ -676,28 +712,28 @@ jobs:
         PYTHON
     - name: Warm previously seen D3D11 game shaders at boot
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-4769-warm-previously-seen-d3d11-game-shaders-at-boot.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-4769-warm-previously-seen-d3d11-game-shaders-at-boot.sh"
     - name: Animate PS2 disc insertion and exit on physical ejection
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-4932-animate-ps2-disc-insertion-and-exit-on-physical-.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-4932-animate-ps2-disc-insertion-and-exit-on-physical-.sh"
     - name: Add adaptive 100 percent EE speed target
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-5088-add-adaptive-100-percent-ee-speed-target.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-5088-add-adaptive-100-percent-ee-speed-target.sh"
     - name: Gate and diagnose adaptive EE trials
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-5162-gate-and-diagnose-adaptive-ee-trials.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-5162-gate-and-diagnose-adaptive-ee-trials.sh"
     - name: Measure graphics presentation and optical disc waits
       if: inputs.ee_profile == 'sample'
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-5230-measure-graphics-presentation-and-optical-disc-w.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-5230-measure-graphics-presentation-and-optical-disc-w.sh"
     - name: Sample EE recompiler event exits
       if: inputs.ee_hotspots == 'on'
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-5348-sample-ee-recompiler-event-exits.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-5348-sample-ee-recompiler-event-exits.sh"
     - name: Capture PS2 instruction words and generated x64 for EE hotspots
       if: inputs.ee_hotspots == 'on'
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-5448-capture-ps2-instruction-words-and-generated-x64-.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-5448-capture-ps2-instruction-words-and-generated-x64-.sh"
     - name: Log effective settings and fixed-interval gameplay summaries
       shell: bash
       run: |
@@ -725,7 +761,7 @@ jobs:
     - name: Reuse EE unsigned comparison flags across empty delay slots
       if: inputs.ee_compare_branch == 'on'
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-5566-reuse-ee-unsigned-comparison-flags-across-empty-.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-5566-reuse-ee-unsigned-comparison-flags-across-empty-.sh"
     - name: Vectorize eligible EE manual code guards
       if: inputs.ee_vector_guard == 'on'
       shell: bash
@@ -832,27 +868,27 @@ jobs:
       env:
         CROW_EE_PROFILE: ${{ inputs.ee_profile }}
         CROW_EE_HOTSPOTS: ${{ inputs.ee_hotspots }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-5763-add-exclusive-ee-event-measurements-and-tracked-.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-5763-add-exclusive-ee-event-measurements-and-tracked-.sh"
     - name: Compact VU CLIP and MAC flag code generation
       shell: bash
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-5876-compact-vu-clip-and-mac-flag-code-generation.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-5876-compact-vu-clip-and-mac-flag-code-generation.sh"
     - name: Shorten VU0 status conversions and report EE thread cycle cost
       shell: bash
       env:
         CROW_VU_STATUS: ${{ inputs.vu_status }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-5934-shorten-vu0-status-conversions-and-report-ee-thr.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-5934-shorten-vu0-status-conversions-and-report-ee-thr.sh"
     - name: Configure Jaguar hybrid compiler
       if: inputs.compiler != 'msvc'
       shell: bash
       env:
         CROW_COMPILER: ${{ inputs.compiler }}
-      run: bash -e -o pipefail "$GITHUB_WORKSPACE/.github/scripts/steps/step-6064-configure-jaguar-hybrid-compiler.sh"
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-6064-configure-jaguar-hybrid-compiler.sh"
     - name: Verify Jaguar instruction target and C++ exception handling
       if: inputs.compiler != 'msvc'
       shell: powershell
       env:
         CROW_COMPILER: ${{ inputs.compiler }}
-      run: . "$env:GITHUB_WORKSPACE/.github/scripts/steps/step-6112-verify-jaguar-instruction-target-and-c-exception.ps1"
+      run: . "$env:RUNNER_TEMP\crowps2-workflow\steps\step-6112-verify-jaguar-instruction-target-and-c-exception.ps1"
     - name: Cache UWP dependencies
       uses: actions/cache@v4
       with:
@@ -1228,7 +1264,7 @@ jobs:
       shell: powershell
       env:
         CROW_COMPILER: ${{ inputs.compiler }}
-      run: . "$env:GITHUB_WORKSPACE/.github/scripts/steps/step-6520-build-and-sign-sse4-package.ps1"
+      run: . "$env:RUNNER_TEMP\crowps2-workflow\steps\step-6520-build-and-sign-sse4-package.ps1"
     - name: Upload build diagnostics
       if: always()
       uses: actions/upload-artifact@v4
