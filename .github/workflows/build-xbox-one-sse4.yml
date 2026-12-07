@@ -1262,7 +1262,73 @@ jobs:
         git diff --check
     - name: Add PSX in-game menu and benchmarks
       shell: bash
-      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-6730-add-psx-in-game-menu-and-benchmarks.sh"
+      run: |
+        python - <<'PYTHON'
+        import base64, gzip, os
+        from pathlib import Path
+        packed = base64.b64decode(
+          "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"
+          "ayfu6ZoTvoMxlUsUSGshuN83/wvZOrHaNTgAAA=="
+        )
+        helper, draw = gzip.decompress(packed).split(b"\0", 1)
+        out_dir = Path(os.environ["RUNNER_TEMP"]) / "crowps2-psx"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "step-6730-add-psx-in-game-menu-and-benchmarks.sh").write_bytes(helper)
+        (out_dir / "psx-host-draw.cpp.inc").write_bytes(draw)
+        PYTHON
+        bash "$RUNNER_TEMP/crowps2-psx/step-6730-add-psx-in-game-menu-and-benchmarks.sh"
     - name: Build and sign SSE4 package
       shell: powershell
       env:
