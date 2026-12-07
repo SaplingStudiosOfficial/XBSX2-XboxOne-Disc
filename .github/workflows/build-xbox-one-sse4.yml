@@ -1260,6 +1260,9 @@ jobs:
         host.write_bytes(data)
         PYTHON
         git diff --check
+    - name: Add PSX in-game menu and benchmarks
+      shell: bash
+      run: bash -e -o pipefail "$RUNNER_TEMP/crowps2-workflow/steps/step-6730-add-psx-in-game-menu-and-benchmarks.sh"
     - name: Build and sign SSE4 package
       shell: powershell
       env:
