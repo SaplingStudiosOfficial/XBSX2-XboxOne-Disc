@@ -1157,9 +1157,12 @@ jobs:
                         hash_data(&sector_count, sizeof(sector_count));
                         for (const toc_entry& entry : toc)
                         {
-                            hash_data(&entry.track, sizeof(entry.track));
-                            hash_data(&entry.control, sizeof(entry.control));
-                            hash_data(&entry.lba, sizeof(entry.lba));
+                            const u32 track = static_cast<u32>(entry.track);
+                            const u32 control = static_cast<u32>(entry.control);
+                            const u32 lba = entry.lba;
+                            hash_data(&track, sizeof(track));
+                            hash_data(&control, sizeof(control));
+                            hash_data(&lba, sizeof(lba));
                         }
                         u8 identity_sector[2352] = {};
                         const u32 identity_lbas[] = { std::min<u32>(16, sector_count - 1), sector_count / 2 };
