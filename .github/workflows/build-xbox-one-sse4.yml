@@ -1171,7 +1171,11 @@ jobs:
                                 fail("Could not verify the inserted PSX disc.");
                                 return;
                             }
-                            hash_data(identity_sector, sizeof(identity_sector));
+                            for (size_t byte = 0; byte < 2352; byte++)
+                            {
+                                disc_identity ^= identity_sector[byte];
+                                disc_identity *= 1099511628211ull;
+                            }
                         }
                         const std::filesystem::path cache_dir = std::filesystem::path(UWP::GetLocalFolder()) / "psx-cache";
                         std::error_code ec;
