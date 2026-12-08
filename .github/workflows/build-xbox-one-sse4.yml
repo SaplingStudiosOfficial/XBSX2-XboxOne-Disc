@@ -1127,7 +1127,7 @@ jobs:
                     };
                     try
                     {
-                        SetLoading("Reading PS1 disc into memory", 0);
+                        SetLoading("Checking PSX disc identity", 0);
                         Error error;
                         auto drive = std::make_unique<IOCtlSrc>(std::string());
                         if (!drive->Reopen(&error) || drive->GetMediaType() >= 0 || !drive->GetSectorCount())
@@ -1142,6 +1142,85 @@ jobs:
                             fail("Not enough available memory to cache this disc safely.");
                             return;
                         }
+                        const u32 sector_count = drive->GetSectorCount();
+                        const auto& toc = drive->ReadTOC();
+                        u64 disc_identity = 14695981039346656037ull;
+                        const auto hash_data = [&disc_identity](const void* data, size_t size)
+                        {
+                            const auto* p = static_cast<const u8*>(data);
+                            for (size_t i = 0; i < size; i++)
+                            {
+                                disc_identity ^= p[i];
+                                disc_identity *= 1099511628211ull;
+                            }
+                        };
+                        hash_data(&sector_count, sizeof(sector_count));
+                        for (const toc_entry& entry : toc)
+                        {
+                            hash_data(&entry.track, sizeof(entry.track));
+                            hash_data(&entry.control, sizeof(entry.control));
+                            hash_data(&entry.lba, sizeof(entry.lba));
+                        }
+                        u8 identity_sector[2352] = {};
+                        const u32 identity_lbas[] = { std::min<u32>(16, sector_count - 1), sector_count / 2 };
+                        for (size_t i = 0; i < std::size(identity_lbas); i++)
+                        {
+                            if (i && identity_lbas[i] == identity_lbas[0]) continue;
+                            if (!drive->ReadSectors2352(identity_lbas[i], 1, identity_sector))
+                            {
+                                fail("Could not verify the inserted PSX disc.");
+                                return;
+                            }
+                            hash_data(identity_sector, sizeof(identity_sector));
+                        }
+                        const std::filesystem::path cache_dir = std::filesystem::path(UWP::GetLocalFolder()) / "psx-cache";
+                        std::error_code ec;
+                        std::filesystem::create_directories(cache_dir, ec);
+                        if (ec) { fail("Could not create PSX cache folder."); return; }
+                        const auto bin_path = cache_dir / "disc.bin";
+                        const auto cue_path = cache_dir / "disc.cue";
+                        const auto meta_path = cache_dir / "disc.meta";
+                        bool cache_hit = false;
+                        u64 cached_checksum = 0;
+                        {
+                            std::ifstream meta(meta_path);
+                            std::string magic;
+                            u32 cached_sectors = 0;
+                            u64 cached_identity = 0;
+                            if (meta >> magic >> cached_sectors >> cached_identity >> cached_checksum &&
+                                magic == "CROWPSX1" && cached_sectors == sector_count && cached_identity == disc_identity &&
+                                std::filesystem::file_size(bin_path, ec) == bytes && !ec)
+                            {
+                                s_runtime.source_image.resize(static_cast<size_t>(bytes));
+                                std::ifstream image(bin_path, std::ios::binary);
+                                constexpr size_t cache_chunk = 8 * 1024 * 1024;
+                                u64 loaded = 0;
+                                while (image && loaded < bytes)
+                                {
+                                    const size_t count = static_cast<size_t>(std::min<u64>(cache_chunk, bytes - loaded));
+                                    image.read(reinterpret_cast<char*>(s_runtime.source_image.data() + loaded), static_cast<std::streamsize>(count));
+                                    if (static_cast<size_t>(image.gcount()) != count) break;
+                                    loaded += count;
+                                    SetLoading("Loading saved PSX game", static_cast<int>(loaded * 70ull / bytes));
+                                }
+                                u64 actual_checksum = 14695981039346656037ull;
+                                if (loaded == bytes)
+                                {
+                                    const auto* p = s_runtime.source_image.data();
+                                    for (size_t i = 0; i < s_runtime.source_image.size(); i++)
+                                    {
+                                        actual_checksum ^= p[i];
+                                        actual_checksum *= 1099511628211ull;
+                                    }
+                                    cache_hit = actual_checksum == cached_checksum;
+                                }
+                                if (!cache_hit) s_runtime.source_image.clear();
+                            }
+                        }
+                        if (cache_hit)
+                            Console.WriteLn("CrowPS2 PSX: verified matching cached disc image; skipping full optical read.");
+                        else
+                        {
                         s_runtime.source_image.resize(static_cast<size_t>(bytes));
                         // Fill the expanded 256 KiB raw-read request; the Xbox reader backs off if rejected.
                         constexpr u32 sectors_per_read = 111;
@@ -1160,38 +1239,39 @@ jobs:
                                 return;
                             }
                             sector += count;
-                            SetLoading("Reading PS1 disc into memory", static_cast<int>(sector * 70ull / drive->GetSectorCount()));
+                            SetLoading("Installing PSX game", static_cast<int>(sector * 70ull / drive->GetSectorCount()));
                         }
                         const u64 read_elapsed_ms = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - disc_read_started).count());
                         const double read_mib_per_second = static_cast<double>(bytes) * 1000.0 /
                             (1024.0 * 1024.0 * static_cast<double>(std::max<u64>(read_elapsed_ms, 1)));
                         Console.WriteLn("CrowPS2 PS1: read %u sectors (%.2f MiB/s)", drive->GetSectorCount(), read_mib_per_second);
+                        u64 image_checksum = 14695981039346656037ull;
+                        for (const u8 byte : s_runtime.source_image)
+                        {
+                            image_checksum ^= byte;
+                            image_checksum *= 1099511628211ull;
+                        }
+                        SetLoading("Saving PSX disc cache", 72);
+                        {
+                            std::ofstream image(bin_path, std::ios::binary | std::ios::trunc);
+                            if (image && image.write(reinterpret_cast<const char*>(s_runtime.source_image.data()),
+                                static_cast<std::streamsize>(s_runtime.source_image.size())))
+                            {
+                                cached_checksum = image_checksum;
+                                cache_hit = false;
+                            }
+                            else Console.WriteLn("CrowPS2 PSX: could not persist disc image cache.");
+                        }
                         if (!s_runtime.running.load(std::memory_order_acquire))
                         {
                             SetLoading("", -1);
                             return;
                         }
-                        SetLoading("Saving PS1 disc cache", 72);
-                        const std::filesystem::path cache_dir = std::filesystem::path(UWP::GetLocalFolder()) / "psx-cache";
-                        std::error_code ec;
-                        std::filesystem::create_directories(cache_dir, ec);
-                        if (ec) { fail("Could not create PS1 cache folder."); return; }
-                        const auto bin_path = cache_dir / "disc.bin";
-                        const auto cue_path = cache_dir / "disc.cue";
-                        {
-                            std::ofstream image(bin_path, std::ios::binary | std::ios::trunc);
-                            if (!image || !image.write(reinterpret_cast<const char*>(s_runtime.source_image.data()),
-                                static_cast<std::streamsize>(s_runtime.source_image.size())))
-                            {
-                                fail("Could not stage the cached disc for PCSX-ReARMed.");
-                                return;
-                            }
                         }
                         std::ofstream cue(cue_path, std::ios::trunc);
                         if (!cue) { fail("Could not create the PS1 cue sheet."); return; }
                         cue << "FILE \"disc.bin\" BINARY\n";
-                        const auto& toc = drive->ReadTOC();
                         if (toc.empty())
                         {
                             cue << "  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n";
@@ -1215,6 +1295,11 @@ jobs:
                             }
                         }
                         cue.close();
+                        if (!cache_hit)
+                        {
+                            std::ofstream meta(meta_path, std::ios::trunc);
+                            meta << "CROWPSX1 " << sector_count << " " << disc_identity << " " << cached_checksum << "\n";
+                        }
                         if (!s_runtime.running.load(std::memory_order_acquire))
                         {
                             SetLoading("", -1);
