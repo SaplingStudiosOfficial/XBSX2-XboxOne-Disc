@@ -10,7 +10,7 @@ $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vs) { throw 'Visual C++ tools not found' }
 $devcmd = Join-Path $vs 'Common7/Tools/VsDevCmd.bat'
-$target = Join-Path $PSScriptRoot 'CrowCss.dll'
+$target = Join-Path $root 'CrowRipper/CrowCss.dll'
 $source = Join-Path $PSScriptRoot 'CrowCss.c'
 $batch = Join-Path $work 'compile.cmd'
 @"
