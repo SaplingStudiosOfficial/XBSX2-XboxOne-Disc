@@ -180,6 +180,8 @@ namespace CrowRipper {
   public async Task<byte[]> ReadBackupAsync(uint lba,ushort count) {
    var data=await ReadAsync(lba,count).ConfigureAwait(false);
    if(movieDiscKey==null) return data;
+   long started=System.Diagnostics.Stopwatch.GetTimestamp();
+   try {
    int i=0;
    while(i<count) {
     ulong pos=(ulong)lba+(uint)i;
@@ -202,6 +204,7 @@ namespace CrowRipper {
     i+=run;
    }
    return data;
+   } finally { RecordCssTicks(System.Diagnostics.Stopwatch.GetTimestamp()-started); }
   }
   void ClearMovieKeys() {
    ClearBytes(movieDiscKey); movieDiscKey=null;
