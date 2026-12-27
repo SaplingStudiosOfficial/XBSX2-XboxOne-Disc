@@ -80,17 +80,21 @@ namespace CrowRipper {
    SetBusy(true);
    try {
     Status.Text = "Running read-only drive diagnostics…";
-    using (var reader = await OpticalReader.OpenAsync(drive)) {
-     string report = await reader.DiagnoseAsync();
-     Status.Text = report;
-     var folder = Destinations.SelectedItem as StorageFolder;
-     if (folder != null) {
-      var file = await folder.CreateFileAsync("CrowRipper-diagnostics.txt",CreationCollisionOption.GenerateUniqueName);
-      await FileIO.WriteTextAsync(file,report);
-      Status.Text += "\nSaved to USB: " + file.Name;
+    string report;
+    try {
+     using (var reader = await OpticalReader.OpenAsync(drive)) {
+      report = await reader.DiagnoseAsync();
      }
+    } catch (Exception ex) {
+     report = "CrowRipper optical diagnostics\nOpen or diagnostic failed: 0x" +
+      ex.HResult.ToString("X8") + " " + ex.Message;
     }
-   } catch (Exception ex) { Status.Text += "\nDiagnostics failed: " + ex.Message; }
+    Status.Text = report;
+    var file = await ApplicationData.Current.LocalFolder.CreateFileAsync(
+     "CrowRipper-diagnostics.txt", CreationCollisionOption.ReplaceExisting);
+    await FileIO.WriteTextAsync(file,report);
+    Status.Text += "\nSaved to app LocalState: CrowRipper-diagnostics.txt";
+   } catch (Exception ex) { Status.Text += "\nCould not save diagnostics: " + ex.Message; }
    finally { SetBusy(false); }
   }
   void CancelClick(object sender, RoutedEventArgs e) { cancellation?.Cancel(); }
