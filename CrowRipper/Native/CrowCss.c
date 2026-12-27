@@ -48,3 +48,15 @@ EXPORT int CrowTitleKey(const uint8_t *disc,const uint8_t *encrypted,uint8_t *ke
 EXPORT void CrowUnscramble(uint8_t *key,uint8_t *sector) {
  if(key && sector) dvdcss_unscramble(key,sector);
 }
+
+EXPORT int CrowUnscrambleBlocks(uint8_t *key,uint8_t *data,int first,int count) {
+ int i, total=0;
+ if(!key || !data || first<0 || count<0) return -1;
+ for(i=0;i<count;i++) {
+  uint8_t *s=data+(first+i)*2048;
+  if(s[0]==0 && s[1]==0 && s[2]==1 && s[3]==0xba && (s[0x14]&0x30)) {
+   dvdcss_unscramble(key,s); s[0x14]&=0x8f; total++;
+  }
+ }
+ return total;
+}
