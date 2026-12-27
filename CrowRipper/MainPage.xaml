@@ -17,9 +17,10 @@
       <ComboBoxItem Content="Movie only (English MPG)"/>
      </ComboBox>
      <TextBlock x:Name="ProfileLabel" Text="Performance profile" FontSize="17"/>
-     <ComboBox x:Name="ReadProfile" HorizontalAlignment="Stretch" SelectedIndex="0">
+     <ComboBox x:Name="ReadProfile" HorizontalAlignment="Stretch" SelectedIndex="2">
       <ComboBoxItem Content="Lower (64 KiB)"/>
       <ComboBoxItem Content="Moderate (512 KiB)"/>
+      <ComboBoxItem Content="Automatic (recommended)"/>
       <ComboBoxItem Content="Aggressive (up to 16 MiB)"/>
      </ComboBox>
      <TextBlock x:Name="SourceLabel" Text="Optical drive" FontSize="17"/>
