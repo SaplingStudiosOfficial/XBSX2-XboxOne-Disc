@@ -70,7 +70,28 @@ namespace CrowRipper {
   async void RefreshClick(object sender, RoutedEventArgs e) { await RefreshAsync(); }
   void SetBusy(bool busy) {
    ModeBox.IsEnabled = Drives.IsEnabled = Destinations.IsEnabled = ImageName.IsEnabled = !busy;
-   RefreshButton.IsEnabled = StartButton.IsEnabled = DiagnosticButton.IsEnabled = !busy; CancelButton.IsEnabled = busy;
+   RefreshButton.IsEnabled = StartButton.IsEnabled = DiagnosticButton.IsEnabled = AuthButton.IsEnabled = !busy; CancelButton.IsEnabled = busy;
+  }
+  async void AuthClick(object sender, RoutedEventArgs e) {
+   var drive = Drives.SelectedItem as DeviceInformation;
+   if (drive == null || ModeBox.SelectedIndex != 0) {
+    Status.Text = "Select an optical drive in Disc image mode first."; return;
+   }
+   SetBusy(true);
+   try {
+    Status.Text = "Testing DVD authentication…";
+    string report;
+    try {
+     using (var reader = await OpticalReader.OpenAsync(drive))
+      report = await reader.TestDvdAuthenticationAsync();
+    } catch (Exception ex) { report = "Drive open failed: " + ex.Message; }
+    Status.Text = report;
+    var file = await ApplicationData.Current.LocalFolder.CreateFileAsync(
+     "CrowRipper-auth-test.txt", CreationCollisionOption.ReplaceExisting);
+    await FileIO.WriteTextAsync(file,report);
+    Status.Text += "\nSaved to app LocalState: CrowRipper-auth-test.txt";
+   } catch (Exception ex) { Status.Text += "\nCould not save test report: " + ex.Message; }
+   finally { SetBusy(false); }
   }
   async void DiagnosticClick(object sender, RoutedEventArgs e) {
    var drive = Drives.SelectedItem as DeviceInformation;
