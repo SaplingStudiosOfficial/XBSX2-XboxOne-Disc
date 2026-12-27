@@ -82,6 +82,22 @@ namespace CrowRipper {
     throw new IOException("Incomplete SCSI response, transfer=" + actual + "." + detail);
    var payload = new byte[size]; Array.Copy(result,Data,payload,0,size); return payload;
   }
+  public async Task CheckDvdProtectionAsync() {
+   byte[] config;
+   try {
+    config = await CommandAsync(new byte[]{0x46,0,0,0,0,0,0,0,8,0},8);
+   } catch (Exception) { return; }
+   int profile = (config[6] << 8) | config[7];
+   if (profile < 0x10 || profile > 0x2f) return;
+   byte[] copyright;
+   try {
+    var cdb = new byte[12]; cdb[0]=0xad; cdb[7]=1; cdb[9]=8;
+    copyright = await CommandAsync(cdb,8);
+   } catch (Exception) { return; }
+   if (copyright[4] != 0)
+    throw new IOException("DVD reports copyright protection (type " + copyright[4] +
+     "). This build cannot decrypt protected video.");
+  }
   public async Task<long> GetSectorCountAsync() {
    var b = await CommandAsync(new byte[]{0x25,0,0,0,0,0,0,0,0,0},8);
    uint last = Be32(b,0), sectorSize = Be32(b,4);
