@@ -32,6 +32,7 @@
     <Compile Include="MainPage.xaml.cs"><DependentUpon>MainPage.xaml</DependentUpon></Compile>
     <Compile Include="OpticalReader.cs" />
     <Compile Include="DvdAuth.cs" />
+    <Compile Include="DvdBackup.cs" />
     <Content Include="CrowCss.dll" />
     <Content Include="Native\COPYING.libdvdcss" />
     <Compile Include="VideoBackup.cs" />
