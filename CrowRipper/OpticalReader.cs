@@ -181,23 +181,45 @@ namespace CrowRipper {
     throw new IOException("Only 2048-byte data discs within READ(10) capacity are supported.");
    return (long)last + 1;
   }
-  int maxReadSectors = 32;
+  int maxReadSectors=32, cleanReads;
+  public int TransferSectors { get; private set; } = 32;
+  public int CurrentReadSectors { get { return maxReadSectors; } }
+  public int ReadRetries { get; private set; }
+  public bool PipelineWrites { get; private set; }
+  public void ConfigureReadProfile(int profile) {
+   TransferSectors=profile==2 ? 8192 : profile==1 ? 256 : 32;
+   PipelineWrites=profile==1 || profile==2;
+   maxReadSectors=TransferSectors; cleanReads=0; ReadRetries=0;
+  }
   public async Task<byte[]> ReadAsync(uint lba, ushort sectors) {
    var data = new byte[checked(sectors * 2048)];
-   int done = 0;
-   while (done < sectors) {
-    int count = Math.Min(maxReadSectors, sectors - done);
-    uint current = checked(lba + (uint)done);
+   int done=0, singleRetries=0;
+   while(done<sectors) {
+    int count=Math.Min(maxReadSectors,sectors-done);
+    uint current=checked(lba+(uint)done);
     try {
-     var block = await ReadBlockAsync(current, (ushort)count);
-     Array.Copy(block, 0, data, done * 2048, block.Length);
-     done += count;
-    } catch (Exception ex) {
-     if (maxReadSectors > 1) {
-      maxReadSectors = maxReadSectors > 8 ? 8 : 1;
+     var block=await ReadBlockAsync(current,(ushort)count).ConfigureAwait(false);
+     Array.Copy(block,0,data,done*2048,block.Length);
+     done+=count; singleRetries=0;
+     if(count==maxReadSectors && maxReadSectors<TransferSectors) {
+      if(++cleanReads>=64) {
+       maxReadSectors=Math.Min(TransferSectors,maxReadSectors*2);
+       cleanReads=0;
+      }
+     }
+    } catch(Exception ex) when (ex is IOException || ex is System.Runtime.InteropServices.COMException || ex is ArgumentException) {
+     cleanReads=0;
+     if(count>1) {
+      ReadRetries++;
+      maxReadSectors=Math.Max(1,Math.Min(maxReadSectors,count/2));
       continue;
      }
-     throw new IOException("Read failed at sector " + current + ". " + ex.Message, ex);
+     if(singleRetries<2) {
+      ReadRetries++;
+      await Task.Delay(singleRetries++==0 ? 150 : 400).ConfigureAwait(false);
+      continue;
+     }
+     throw new IOException("Read failed at sector " + current + ". " + ex.Message,ex);
     }
    }
    return data;
