@@ -1,0 +1,58 @@
+name: Build CrowRipper Xbox
+on:
+  workflow_dispatch:
+  push:
+    branches: [crowripper-build]
+    paths:
+      - 'CrowRipper/**'
+      - '.github/workflows/build-crowripper.yml'
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install UWP tools
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          if (!$vs) { throw "Visual Studio not found" }
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+          $uwp = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Workload.Universal -property installationPath
+          if (!$uwp) {
+            $p = Start-Process $installer -ArgumentList @('modify','--installPath',"`"$vs`"",'--add','Microsoft.VisualStudio.Workload.Universal','--includeRecommended','--quiet','--norestart') -Wait -PassThru
+            if ($p.ExitCode -notin @(0,3010)) { throw "UWP installation failed: $($p.ExitCode)" }
+          }
+      - uses: microsoft/setup-msbuild@v2
+      - name: Restore artwork
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force CrowRipper/Assets | Out-Null
+          [IO.File]::WriteAllBytes((Join-Path (Resolve-Path CrowRipper/Assets) 'Splash.png'), [Convert]::FromBase64String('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'))
+          [IO.File]::WriteAllBytes((Join-Path (Resolve-Path CrowRipper/Assets) 'Square150.png'), [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAJYAAACWCAYAAAA8AXHiAAADMklEQVR4nO3Su6EUUQxEwRcCJjYO4REZEZANHlEAGbzZj6avpDKOuztXXR9fvn7/K727j/QHaGZgqSSwVBJYKgkslQSWSgJLJYGlksBSSWCpJLBUElgqCSyVBJZKAkslgaWSwFJJYKkksFQSWCoJLJUE1v++/fz19tJvSrcSVgUk0JbCSmDajGw0rDSgzchGwkpjAWwYrDQOwIbBSmMAbBis9PiADYSVHhyuYbDSIwM2EFZ62BNKbzAOVnrQk0pvMQJWesSTS2/TFlZ6uA6lN2oHKz1Yp9JbtYGVHqpj6c2Oh5UeqHPp7Y6FlR5mQukNj4OVHmRS6S3BGlp6y2NgpYeYWHrTOKz0AJNbCyt9+A2BJbCg6tUaWOlDbwwsgQVVr8ASWFD1CiyBBVWvwBJYUPUKrGA/fv/5tPQ3gtWkK5gmIGsPK33AO0B1BQZWE1DdgIHVEFUHXG1hpQ+XRrUZ10pYd6I6HRdYAVRX3tgdF1g3onrmrV1xtYOVPtizsF55c0dYVbjWwKoE9Siw9C3AAgusk2HdiaojLrAKYFW9/zNc6ZuABRZYJ8JKoeqECyywwEofCyywwAILLLDAAgsssMACCyywwAJrIK4OqMACC6xOsKpwffaf6ZuA1RBXJ1RggQXWibCu4HoV2JXfT9+gPawTcV0Z/llcV387fYM7UK2D9Qiuq8Ae+b3028E6CNe7Sr8ZrIG40m8dBwuunajWw6rGlX4bWAe0CdQIWJ1wvQos/e2noALrDcjS3wiWjmoELLjO6o69wVrYKFhwndFdW4O1rJGw4NqBCqxljYYF13xUYC1qBSy4ZqOKwoJrLiqwFrQSFlwzUR0BC655qI6BBdcsVGANLb3lUbDgmoPqOFhwzUB1JCy4+qM6FhZcvVEdDQuuvqiOhwVXT1QtYAHWC1Q7WHD1QdUO1nZc6duPhrURWPrWq2BtwZW+8UpYk4GlbwrWMGDpG4I1DFj6ZmANA5a+EViDkKVvAdYgZOk3gzUEWvpN6cBSSWCpJLBUElgqCSyVBJZKAkslgaWSwFJJYKkksFQSWCoJLJUElkoCSyWBpZLAUklgqSSwVBJYKgkslfQPrtcN4/OFobkAAAAASUVORK5CYII='))
+          [IO.File]::WriteAllBytes((Join-Path (Resolve-Path CrowRipper/Assets) 'Square44.png'), [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAACwAAAAsCAYAAAAehFoBAAAAtUlEQVR4nO3Yuw2AMAxF0YxASU3DeEzGBGxDxxTQIoGCf3ES84rb2qeylKRhnM+eSrUBALcWwACXAE/rRq4qmAO1govAGqgWzgZbYiVoFrgElosmg0tiOWgS2ANLRccDe2Ip6FhgybJlPx5Zos3Ab1AN3A38Nqc5cA4rRQMMMMCRrsQd3M0dzsElc0RgKVpbzhMP7I3+ssQEe6Epjriv5pJozv74Pz9WcOnOf/1e1ghggAF27gJYv52I50/2fwAAAABJRU5ErkJggg=='))
+          [IO.File]::WriteAllBytes((Join-Path (Resolve-Path CrowRipper/Assets) 'StoreLogo.png'), [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAADIAAAAyCAYAAAAeP4ixAAAA3ElEQVR4nO3ZsRGDMAwFUEZISU2T8ZiMCdiGLlMkbQ5wIslC+sa/+K3vv9Nhgxke4/N9hwzZBQghBDyEoIWQUqZlFQcOoil/Faoa4oHwwJghngAPkAlyJcKKUUMiEBaMChKJ0GL6g2QgNBgRJBMhxRAiyby9DkmDeAE8QKGQfeHvtWoxKZBfa8JDSpMoQbSYcIhkAyGEkB6fEelU4Het/VSaPkfOMBAnuxVTAlnX+teRb79NQrIxkn79fbPfChKN0fTq96YxAmPpw9t4b0xtB/6xQgshaCEELYSg5QOB3HyIShZ5hwAAAABJRU5ErkJggg=='))
+      - name: Create package signing certificate
+        shell: pwsh
+        run: |
+          $password = [guid]::NewGuid().ToString('N')
+          $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=CrowRipperDev' -KeyUsage DigitalSignature -FriendlyName 'CrowRipper development' -CertStoreLocation 'Cert:\CurrentUser\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3') -KeyExportPolicy Exportable
+          $secure = ConvertTo-SecureString $password -AsPlainText -Force
+          $pfx = Join-Path $env:RUNNER_TEMP 'CrowRipper.pfx'
+          Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $secure | Out-Null
+          New-Item -ItemType Directory -Force output | Out-Null
+          Export-Certificate -Cert $cert -FilePath output/CrowRipper.cer | Out-Null
+          "CROW_PFX=$pfx" >> $env:GITHUB_ENV
+          "CROW_PWD=$password" >> $env:GITHUB_ENV
+      - name: Build signed x64 package
+        shell: pwsh
+        run: |
+          msbuild CrowRipper/CrowRipper.sln /restore /m /p:Configuration=Release /p:Platform=x64 /p:AppxBundle=Never /p:UapAppxPackageBuildMode=SideloadOnly /p:AppxPackageSigningEnabled=true "/p:PackageCertificateKeyFile=$env:CROW_PFX" "/p:PackageCertificatePassword=$env:CROW_PWD" "/p:AppxPackageDir=$pwd\output\packages\"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CrowRipper-Xbox-x64
+          path: output/
+          if-no-files-found: error
