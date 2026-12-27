@@ -9,6 +9,10 @@ namespace CrowRipper {
    internal static extern int CrowCryptKey(int type,int variant,byte[] challenge,[Out] byte[] key);
    [DllImport("CrowCss.dll", CallingConvention=CallingConvention.Cdecl)]
    internal static extern int CrowDiscKey(byte[] encrypted,[Out] byte[] key);
+   [DllImport("CrowCss.dll", CallingConvention=CallingConvention.Cdecl)]
+   internal static extern int CrowTitleKey(byte[] disc,byte[] encrypted,[Out] byte[] key);
+   [DllImport("CrowCss.dll", CallingConvention=CallingConvention.Cdecl)]
+   internal static extern int CrowUnscrambleBlocks(byte[] key,[In,Out] byte[] data,int first,int count);
   }
   static byte[] KeyCommand(byte opcode,int format,int agid,int length) {
    var cdb = new byte[12]; cdb[0]=opcode;
