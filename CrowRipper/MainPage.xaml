@@ -23,6 +23,7 @@
      <TextBox x:Name="ImageName" Text="Disc" MaxLength="80"/>
      <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,8,0,0">
       <Button x:Name="RefreshButton" Content="Refresh" Click="RefreshClick"/>
+      <Button x:Name="DiagnosticButton" Content="Diagnose drive" Click="DiagnosticClick"/>
       <Button x:Name="StartButton" Content="Start rip" Background="#147D8D" Foreground="White" Click="StartClick"/>
       <Button x:Name="CancelButton" Content="Cancel" IsEnabled="False" Click="CancelClick"/>
      </StackPanel>
