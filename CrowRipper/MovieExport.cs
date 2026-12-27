@@ -19,10 +19,20 @@ namespace CrowRipper {
    public long TotalSectors { get; internal set; }
    public long ProcessedSectors { get; internal set; }
    public string Description { get; internal set; }
+   public string AudioDescription { get; internal set; }
+   public int SubtitleCount { get { return Subtitles.Count; } }
+  }
+  sealed class CellSpan {
+   internal uint Start;
+   internal ulong End;
+  }
+  sealed class LogicalVob {
+   internal uint FileStart;
+   internal ulong Start, End;
   }
   sealed class TitleCandidate {
    internal int Set;
-   internal uint First, Last;
+   internal readonly List<CellSpan> Cells=new List<CellSpan>();
    internal int Seconds;
    internal byte[] Ifo;
    internal int Pgc;
@@ -38,7 +48,9 @@ namespace CrowRipper {
    if(offset==0 || offset>int.MaxValue) throw new IOException("Missing DVD navigation table.");
    int p=(int)offset; Range(b,p,8); return p;
   }
+  List<IsoEntry> cachedVideoFiles;
   async Task<List<IsoEntry>> MovieVideoFilesAsync() {
+   if(cachedVideoFiles!=null) return cachedVideoFiles;
    IsoEntry root=null;
    for(uint lba=16;lba<32;lba++) {
     var b=await ReadAsync(lba,1);
@@ -46,12 +58,14 @@ namespace CrowRipper {
     if(b[0]==1) { root=IsoRecord(b,156,2048); break; }
     if(b[0]==255) break;
    }
-   if(root==null) throw new IOException("Movie-only export requires an ISO 9660 directory bridge.");
+   if(root==null) throw new IOException("DVD access requires an ISO 9660 directory bridge.");
+   RequireSingleExtent(root);
    var entries=await ReadIsoDirectoryAsync(root.Start,root.Length);
    var video=entries.Find(e=>string.Equals(e.Name,"VIDEO_TS",StringComparison.OrdinalIgnoreCase) && (e.Flags&2)!=0);
    if(video==null) throw new IOException("VIDEO_TS directory not found.");
    RequireSingleExtent(video);
-   return await ReadIsoDirectoryAsync(video.Start,video.Length);
+   cachedVideoFiles=await ReadIsoDirectoryAsync(video.Start,video.Length);
+   return cachedVideoFiles;
   }
   async Task<byte[]> MovieIfoAsync(List<IsoEntry> files,string name) {
    var f=files.Find(e=>string.Equals(e.Name,name,StringComparison.OrdinalIgnoreCase));
@@ -90,18 +104,19 @@ namespace CrowRipper {
    int cells=ifo[pgc+3], cellTable=checked(pgc+B16(ifo,pgc+0xe8));
    if(cells==0) throw new IOException("Empty program chain.");
    Range(ifo,cellTable,cells*24);
-   uint first=0,last=0;
+   int seconds=Bcd(ifo[pgc+4])*3600+Bcd(ifo[pgc+5])*60+Bcd(ifo[pgc+6]);
+   var candidate=new TitleCandidate { Set=set, Seconds=seconds, Ifo=ifo, Pgc=pgc };
    for(int i=0;i<cells;i++) {
     int c=cellTable+i*24;
     if((ifo[c]&0xf4)!=0 || ifo[c+3]!=0) throw new IOException("Angle, interleaved or scripted cells are unsupported.");
     uint a=Be32(ifo,c+8), z=Be32(ifo,c+20);
-    if(z<a || (i>0 && (ulong)a!=(ulong)last+1))
-     throw new IOException("Non-contiguous cells are unsupported.");
-    if(i==0) first=a;
-    last=z;
+    if(z<a) throw new IOException("Invalid cell sector range.");
+    ulong end=(ulong)z+1;
+    var previous=candidate.Cells.Count==0 ? null : candidate.Cells[candidate.Cells.Count-1];
+    if(previous!=null && previous.End==a) previous.End=end;
+    else candidate.Cells.Add(new CellSpan { Start=a, End=end });
    }
-   int seconds=Bcd(ifo[pgc+4])*3600+Bcd(ifo[pgc+5])*60+Bcd(ifo[pgc+6]);
-   return new TitleCandidate { Set=set, First=first, Last=last, Seconds=seconds, Ifo=ifo, Pgc=pgc };
+   return candidate;
   }
   static bool English(byte[] b,int p) {
    return ((b[p]>>2)&3)==1 && b[p+2]==(byte)'e' && b[p+3]==(byte)'n';
@@ -117,19 +132,24 @@ namespace CrowRipper {
   }
   static void SelectMovieStreams(TitleCandidate title,MoviePlan plan,bool subtitles) {
    var b=title.Ifo; int pgc=title.Pgc;
-   int chosen=-1, best=-1;
+   int chosen=-1, best=-1, channels=0, chosenFormat=-1;
    int audioCount=Math.Min(8,(int)b[0x203]);
    for(int i=0;i<audioCount;i++) {
     int attr=0x204+i*8, control=pgc+12+i*2;
     if((b[control]&0x80)==0 || !English(b,attr)) continue;
-    int id=AudioId(b[attr]>>5,b[control]&7);
-    if(id<0) continue;
-    int extension=b[attr+5], score=extension==1 ? 2 : extension==0 ? 1 : -1;
-    if(score<0) continue;
-    if(score>best) { best=score; chosen=id; }
+    int format=b[attr]>>5, id=AudioId(format,b[control]&7);
+    int extension=b[attr+5];
+    if(id<0 || (extension!=0 && extension!=1)) continue;
+    int channelCount=(b[attr+1]&7)+1;
+    // Prefer the most channels, then lossless PCM, DTS, AC-3 and MPEG.
+    int codecRank=format==4 ? 4 : format==6 ? 3 : format==0 ? 2 : 1;
+    int score=channelCount*100+codecRank*10+(extension==1 ? 1 : 0);
+    if(score>best) { best=score; chosen=id; channels=channelCount; chosenFormat=format; }
    }
-   if(chosen<0) throw new IOException("No supported English audio stream is identified in the main title.");
+   if(chosen<0) throw new IOException("No supported English main audio stream is identified.");
    plan.Audio.Add(chosen);
+   string codec=chosenFormat==4 ? "LPCM" : chosenFormat==6 ? "DTS" : chosenFormat==0 ? "AC-3" : "MPEG audio";
+   plan.AudioDescription=codec + ", " + channels + " channels";
    if(subtitles) {
     int subCount=Math.Min(32,(int)b[0x255]);
     bool wide=((b[0x200]>>2)&3)==3;
@@ -165,24 +185,34 @@ namespace CrowRipper {
    var plan=new MoviePlan();
    SelectMovieStreams(best,plan,subtitles);
    string prefix=string.Format("VTS_{0:D2}_",best.Set);
-   ulong logical=0, begin=best.First, end=(ulong)best.Last+1;
+   var logicalFiles=new List<LogicalVob>();
+   ulong logical=0;
    for(int n=1;n<=9;n++) {
     string name=prefix+n+".VOB";
     var f=files.Find(e=>string.Equals(e.Name,name,StringComparison.OrdinalIgnoreCase));
     if(f==null) break;
     RequireSingleExtent(f);
     ulong length=((ulong)f.Length+2047)/2048;
-    ulong from=Math.Max(begin,logical), to=Math.Min(end,logical+length);
-    if(to>from) {
-     ulong physical=(ulong)f.Start+from-logical;
-     if(physical>uint.MaxValue) throw new IOException("VOB extent exceeds drive capacity.");
-     plan.Segments.Add(new MovieSegment { Start=(uint)physical, Count=checked((long)(to-from)) });
-     plan.TotalSectors=checked(plan.TotalSectors+(long)(to-from));
-    }
+    logicalFiles.Add(new LogicalVob { FileStart=f.Start, Start=logical, End=logical+length });
     logical+=length;
    }
-   if(plan.TotalSectors==0 || (ulong)plan.TotalSectors!=end-begin)
-    throw new IOException("Movie title extends beyond the available VOB files.");
+   foreach(var cell in best.Cells) {
+    ulong begin=cell.Start, end=cell.End, covered=0;
+    foreach(var file in logicalFiles) {
+     ulong from=Math.Max(begin,file.Start), to=Math.Min(end,file.End);
+     if(to<=from) continue;
+     ulong physical=(ulong)file.FileStart+from-file.Start, length=to-from;
+     if(physical+length>uint.MaxValue+1UL) throw new IOException("VOB extent exceeds drive capacity.");
+     var previous=plan.Segments.Count==0 ? null : plan.Segments[plan.Segments.Count-1];
+     if(previous!=null && (ulong)previous.Start+(ulong)previous.Count==physical)
+      previous.Count=checked(previous.Count+(long)length);
+     else plan.Segments.Add(new MovieSegment { Start=(uint)physical, Count=checked((long)length) });
+     plan.TotalSectors=checked(plan.TotalSectors+(long)length);
+     covered+=length;
+    }
+    if(covered!=end-begin) throw new IOException("Movie cell extends beyond the available VOB files.");
+   }
+   if(plan.TotalSectors==0) throw new IOException("Empty movie title.");
    plan.Description=string.Format("Title set {0:D2}, {1} minutes",best.Set,best.Seconds/60);
    return plan;
   }
