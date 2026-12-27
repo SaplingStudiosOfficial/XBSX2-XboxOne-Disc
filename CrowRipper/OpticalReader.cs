@@ -82,6 +82,32 @@ namespace CrowRipper {
     throw new IOException("Incomplete SCSI response, transfer=" + actual + "." + detail);
    var payload = new byte[size]; Array.Copy(result,Data,payload,0,size); return payload;
   }
+  // Test session allocation only. Always release the grant without reading keys.
+  async Task<string> DiagnoseDvdSessionAsync() {
+   var start = new IOControlCode(0x33, 0x400, (IOControlAccessMode)1, (IOControlBufferingMethod)0);
+   var end = new IOControlCode(0x33, 0x403, (IOControlAccessMode)1, (IOControlBufferingMethod)0);
+   try {
+    var input = CryptographicBuffer.CreateFromByteArray(new byte[4]);
+    var output = CryptographicBuffer.CreateFromByteArray(new byte[4]);
+    uint n = await device.SendIOControlAsync(start,input,output);
+    CryptographicBuffer.CopyToByteArray(output,out byte[] grant);
+    if (n != 4 || grant.Length < 4)
+     return "DVD session start returned an unexpected length: " + n;
+    try {
+     return "DVD session allocation succeeded; authentication and video access remain untested.";
+    } finally {
+     try {
+      var releaseInput = CryptographicBuffer.CreateFromByteArray(grant);
+      var releaseOutput = CryptographicBuffer.CreateFromByteArray(new byte[4]);
+      await device.SendIOControlAsync(end,releaseInput,releaseOutput);
+     } catch (Exception ex) {
+      System.Diagnostics.Debug.WriteLine("DVD session release failed: " + ex.Message);
+     }
+    }
+   } catch (Exception ex) {
+    return "DVD session start failed: 0x" + ex.HResult.ToString("X8") + " " + ex.Message;
+   }
+  }
   public async Task<string> DiagnoseAsync() {
    var report = new System.Text.StringBuilder();
    report.AppendLine("CrowRipper optical diagnostics");
@@ -127,6 +153,7 @@ namespace CrowRipper {
      report.AppendLine(probe.Name + " failed HRESULT=0x" + ex.HResult.ToString("X8") + " " + ex.Message);
     }
    }
+   report.AppendLine(await DiagnoseDvdSessionAsync());
    return report.ToString();
   }
   public async Task CheckDvdProtectionAsync() {
