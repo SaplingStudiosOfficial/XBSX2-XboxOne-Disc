@@ -250,7 +250,7 @@ namespace CrowRipper {
      cancellation.Token.ThrowIfCancellationRequested();
      partial = await folder.CreateFileAsync(Guid.NewGuid().ToString("N") + ".partial.iso", CreationCollisionOption.FailIfExists);
      reader.BeginTransfer();
-     var writes=new WriteMeter();
+     var isoWrites=new WriteMeter();
      var clock=Stopwatch.StartNew();
      long lastUi=-250;
      using (var stream=await partial.OpenStreamForWriteAsync()) {
@@ -262,7 +262,7 @@ namespace CrowRipper {
         ushort count=(ushort)Math.Min((long)reader.ChunkSectors,sectors-lba);
         var bytes=await reader.ReadBackupAsync(checked((uint)lba),count);
         await pending;
-        pending=writes.WriteAsync(stream,bytes,cancellation.Token);
+        pending=isoWrites.WriteAsync(stream,bytes,cancellation.Token);
         if(!reader.PipelineWrites) await pending;
         lba+=count;
         if(clock.ElapsedMilliseconds-lastUi>=250) {
@@ -274,10 +274,10 @@ namespace CrowRipper {
         }
        }
       } finally { await pending; }
-      await writes.FlushAsync(stream,cancellation.Token);
+      await isoWrites.FlushAsync(stream,cancellation.Token);
      }
      clock.Stop();
-     await SavePerformanceAsync(reader,writes,clock);
+     await SavePerformanceAsync(reader,isoWrites,clock);
     }
     cancellation.Token.ThrowIfCancellationRequested();
     await partial.RenameAsync(name + ".iso", NameCollisionOption.GenerateUniqueName);
