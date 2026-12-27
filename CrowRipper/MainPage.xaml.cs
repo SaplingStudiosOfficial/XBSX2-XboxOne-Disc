@@ -67,12 +67,13 @@ namespace CrowRipper {
   async void ModeChanged(object sender, SelectionChangedEventArgs e) {
    if (ready && cancellation == null) {
     SubtitleBox.Visibility = ModeBox.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+    ProfileLabel.Visibility = ReadProfile.Visibility = ModeBox.SelectedIndex == 1 ? Visibility.Collapsed : Visibility.Visible;
     await RefreshAsync();
    }
   }
   async void RefreshClick(object sender, RoutedEventArgs e) { await RefreshAsync(); }
   void SetBusy(bool busy) {
-   ModeBox.IsEnabled = Drives.IsEnabled = Destinations.IsEnabled = ImageName.IsEnabled = SubtitleBox.IsEnabled = !busy;
+   ModeBox.IsEnabled = Drives.IsEnabled = Destinations.IsEnabled = ImageName.IsEnabled = SubtitleBox.IsEnabled = ReadProfile.IsEnabled = !busy;
    RefreshButton.IsEnabled = StartButton.IsEnabled = DiagnosticButton.IsEnabled = AuthButton.IsEnabled = !busy; CancelButton.IsEnabled = busy;
   }
   async void AuthClick(object sender, RoutedEventArgs e) {
@@ -158,6 +159,7 @@ namespace CrowRipper {
     }
     Status.Text = "Opening optical drive…";
     using (var reader = await OpticalReader.OpenAsync(drive)) {
+     reader.ConfigureReadProfile(ReadProfile.SelectedIndex);
      Status.Text = "Preparing disc access…";
      await reader.PrepareBackupAsync();
      if (movieMode) {
@@ -166,16 +168,26 @@ namespace CrowRipper {
       cancellation.Token.ThrowIfCancellationRequested();
       partial = await folder.CreateFileAsync(Guid.NewGuid().ToString("N") + ".partial.mpg", CreationCollisionOption.FailIfExists);
       var timer = Stopwatch.StartNew();
+      long lastUi=-250;
       using (var stream = await partial.OpenStreamForWriteAsync()) {
-       while (true) {
-        cancellation.Token.ThrowIfCancellationRequested();
-        var chunk = await reader.ReadMovieChunkAsync(plan);
-        if (chunk == null) break;
-        await stream.WriteAsync(chunk,0,chunk.Length,cancellation.Token);
-        Progress.Value = 100.0 * plan.ProcessedSectors / plan.TotalSectors;
-        Status.Text = string.Format("{0:F1}%  •  {1}", Progress.Value, plan.Description);
-       }
-       var endCode = new byte[]{0,0,1,0xb9};
+       Task pending=Task.CompletedTask;
+       try {
+        while (true) {
+         cancellation.Token.ThrowIfCancellationRequested();
+         var chunk=await reader.ReadMovieChunkAsync(plan);
+         if(chunk==null) break;
+         await pending;
+         pending=stream.WriteAsync(chunk,0,chunk.Length,cancellation.Token);
+         if(!reader.PipelineWrites) await pending;
+         if(timer.ElapsedMilliseconds-lastUi>=250) {
+          lastUi=timer.ElapsedMilliseconds;
+          Progress.Value=100.0*plan.ProcessedSectors/plan.TotalSectors;
+          Status.Text=string.Format("{0:F1}%  •  {1}  •  {2} KiB reads  •  {3} retries",
+           Progress.Value,plan.Description,reader.CurrentReadSectors*2,reader.ReadRetries);
+         }
+        }
+       } finally { await pending; }
+       var endCode=new byte[]{0,0,1,0xb9};
        await stream.WriteAsync(endCode,0,endCode.Length,cancellation.Token);
        await stream.FlushAsync(cancellation.Token);
       }
@@ -188,20 +200,29 @@ namespace CrowRipper {
      long sectors = await reader.GetSectorCountAsync();
      cancellation.Token.ThrowIfCancellationRequested();
      partial = await folder.CreateFileAsync(Guid.NewGuid().ToString("N") + ".partial.iso", CreationCollisionOption.FailIfExists);
-     var clock = Stopwatch.StartNew();
-     using (var stream = await partial.OpenStreamForWriteAsync()) {
-      long lba = 0;
-      while (lba < sectors) {
-       cancellation.Token.ThrowIfCancellationRequested();
-       ushort count = (ushort)Math.Min(32, sectors-lba);
-       var bytes = await reader.ReadBackupAsync(checked((uint)lba),count);
-       await stream.WriteAsync(bytes,0,bytes.Length,cancellation.Token);
-       lba += count;
-       double rate = lba * 2048.0 / Math.Max(clock.Elapsed.TotalSeconds,0.01) / 1048576;
-       Progress.Value = 100.0 * lba / sectors;
-       Status.Text = string.Format("{0:F1}%  •  {1:F1} MiB/s  •  {2:F1} / {3:F1} GiB",
-        Progress.Value,rate,lba*2048.0/1073741824,sectors*2048.0/1073741824);
-      }
+     var clock=Stopwatch.StartNew();
+     long lastUi=-250;
+     using (var stream=await partial.OpenStreamForWriteAsync()) {
+      long lba=0;
+      Task pending=Task.CompletedTask;
+      try {
+       while(lba<sectors) {
+        cancellation.Token.ThrowIfCancellationRequested();
+        ushort count=(ushort)Math.Min((long)reader.TransferSectors,sectors-lba);
+        var bytes=await reader.ReadBackupAsync(checked((uint)lba),count);
+        await pending;
+        pending=stream.WriteAsync(bytes,0,bytes.Length,cancellation.Token);
+        if(!reader.PipelineWrites) await pending;
+        lba+=count;
+        if(clock.ElapsedMilliseconds-lastUi>=250) {
+         lastUi=clock.ElapsedMilliseconds;
+         double rate=lba*2048.0/Math.Max(clock.Elapsed.TotalSeconds,0.01)/1048576;
+         Progress.Value=100.0*lba/sectors;
+         Status.Text=string.Format("{0:F1}%  •  {1:F1} MiB/s  •  {2} KiB reads  •  {3} retries",
+          Progress.Value,rate,reader.CurrentReadSectors*2,reader.ReadRetries);
+        }
+       }
+      } finally { await pending; }
       await stream.FlushAsync(cancellation.Token);
      }
     }
