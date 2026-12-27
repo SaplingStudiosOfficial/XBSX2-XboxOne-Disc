@@ -13,7 +13,7 @@ namespace CrowRipper {
   public static readonly string Selector = CustomDevice.GetDeviceSelector(
    new Guid("53F56308-B6BF-11D0-94F2-00A0C91EFB8B"));
   const int Header = 56, Sense = 32, Data = Header + Sense;
-  readonly CustomDevice device;
+  CustomDevice device;
   readonly IOControlCode control = new IOControlCode(4, 0x401,
    (IOControlAccessMode)3, (IOControlBufferingMethod)0);
   OpticalReader(CustomDevice device) { this.device = device; }
@@ -35,7 +35,9 @@ namespace CrowRipper {
    U32(b,12,(uint)size); U32(b,16,30); U32(b,24,Data); U32(b,32,Header);
    Array.Copy(cdb,0,b,36,cdb.Length);
    var input = CryptographicBuffer.CreateFromByteArray(b);
-   var output = await device.SendIOControlAsync(control, input, input);
+   var output = CryptographicBuffer.CreateFromByteArray(new byte[b.Length]);
+   uint returned = await device.SendIOControlAsync(control, input, output);
+   if (returned < Data + size) throw new IOException("The drive returned a short SCSI response.");
    CryptographicBuffer.CopyToByteArray(output, out byte[] result);
    if (result.Length < Data) throw new IOException("The drive returned a short SCSI response.");
    if (result[2] != 0) throw new IOException("Drive reported SCSI status " + result[2] +
@@ -59,6 +61,6 @@ namespace CrowRipper {
    cdb[7]=(byte)(sectors>>8); cdb[8]=(byte)sectors;
    return CommandAsync(cdb,checked(sectors*2048));
   }
-  public void Dispose() { device.Dispose(); }
+  public void Dispose() { device = null; }
  }
 }
