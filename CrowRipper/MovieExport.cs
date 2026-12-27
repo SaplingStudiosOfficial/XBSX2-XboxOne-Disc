@@ -250,14 +250,17 @@ namespace CrowRipper {
   public async Task<byte[]> ReadMovieChunkAsync(MoviePlan plan) {
    if(plan.SegmentIndex>=plan.Segments.Count) return null;
    var segment=plan.Segments[plan.SegmentIndex];
-   ushort count=(ushort)Math.Min((long)TransferSectors,segment.Count-plan.Offset);
+   ushort count=(ushort)Math.Min((long)ChunkSectors,segment.Count-plan.Offset);
    uint lba=checked((uint)((ulong)segment.Start+(ulong)plan.Offset));
    var bytes=await ReadBackupAsync(lba,count).ConfigureAwait(false);
    byte[] filtered;
-   using(var output=new MemoryStream(bytes.Length)) {
-    for(int i=0;i<count;i++) WriteMovieSector(bytes,i*2048,plan,output);
-    filtered=output.ToArray();
-   }
+   long started=System.Diagnostics.Stopwatch.GetTimestamp();
+   try {
+    using(var output=new MemoryStream(bytes.Length)) {
+     for(int i=0;i<count;i++) WriteMovieSector(bytes,i*2048,plan,output);
+     filtered=output.ToArray();
+    }
+   } finally { RecordFilterTicks(System.Diagnostics.Stopwatch.GetTimestamp()-started); }
    plan.Offset+=count; plan.ProcessedSectors+=count;
    if(plan.Offset==segment.Count) { plan.SegmentIndex++; plan.Offset=0; }
    return filtered;
