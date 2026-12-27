@@ -1,0 +1,31 @@
+<Page x:Class="CrowRipper.MainPage" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" RequestedTheme="Dark" Background="#101827">
+ <Grid Padding="64,42,64,42">
+  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <StackPanel Orientation="Horizontal" Spacing="18" Margin="0,0,0,30">
+   <Border Width="58" Height="58" CornerRadius="14" Background="#176A79"><FontIcon Glyph="&#xE958;" FontSize="32" Foreground="White"/></Border>
+   <StackPanel VerticalAlignment="Center"><TextBlock Text="CrowRipper" FontSize="34" FontWeight="SemiBold"/><TextBlock Text="DISC IMAGE TOOL" FontSize="12" CharacterSpacing="190" Foreground="#66D9E8"/></StackPanel>
+  </StackPanel>
+  <Border Grid.Row="1" Background="#192437" CornerRadius="18" Padding="32">
+   <ScrollViewer VerticalScrollBarVisibility="Auto">
+    <StackPanel Spacing="15">
+     <TextBlock Text="Create a disc image" FontSize="26" FontWeight="SemiBold"/>
+     <TextBlock Text="Insert a readable data DVD or Blu-ray and connect your USB drive." Foreground="#B7C7D9" TextWrapping="Wrap"/>
+     <TextBlock Text="Optical drive" FontSize="17" Margin="0,10,0,0"/>
+     <ComboBox x:Name="Drives" HorizontalAlignment="Stretch" DisplayMemberPath="Name"/>
+     <TextBlock Text="USB destination" FontSize="17"/>
+     <ComboBox x:Name="Destinations" HorizontalAlignment="Stretch" DisplayMemberPath="Name"/>
+     <TextBlock Text="Image name" FontSize="17"/>
+     <TextBox x:Name="ImageName" Text="Disc" MaxLength="80"/>
+     <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,8,0,0">
+      <Button x:Name="RefreshButton" Content="Refresh" Click="RefreshClick"/>
+      <Button x:Name="StartButton" Content="Start rip" Background="#147D8D" Foreground="White" Click="StartClick"/>
+      <Button x:Name="CancelButton" Content="Cancel" IsEnabled="False" Click="CancelClick"/>
+     </StackPanel>
+     <ProgressBar x:Name="Progress" Minimum="0" Maximum="100" Value="0" Foreground="#66D9E8" Height="8"/>
+     <TextBlock x:Name="Status" Text="Ready" Foreground="#B7C7D9" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
+    </StackPanel>
+   </ScrollViewer>
+  </Border>
+  <TextBlock Grid.Row="2" Text="Xbox Developer Mode  •  Data discs only" Foreground="#8497AF" Margin="0,20,0,0" FontSize="13"/>
+ </Grid>
+</Page>
