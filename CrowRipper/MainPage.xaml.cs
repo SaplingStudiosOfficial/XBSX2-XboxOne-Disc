@@ -11,34 +11,79 @@ using Windows.UI.Xaml.Controls;
 
 namespace CrowRipper {
  public sealed partial class MainPage : Page {
+  sealed class VideoSource {
+   public StorageFolder Root { get; set; }
+   public string Name { get; set; }
+  }
+  bool ready;
   CancellationTokenSource cancellation;
   public MainPage() {
    InitializeComponent();
-   Loaded += async (s,e) => await RefreshAsync();
+   Loaded += async (s,e) => { ready = true; await RefreshAsync(); };
   }
   async Task RefreshAsync() {
    try {
     Status.Text = "Scanning devices…";
-    var drives = await DeviceInformation.FindAllAsync(OpticalReader.Selector);
-    Drives.ItemsSource = drives.ToArray();
-    if (drives.Count > 0) Drives.SelectedIndex = 0;
     var folders = await KnownFolders.RemovableDevices.GetFoldersAsync();
     Destinations.ItemsSource = folders;
     if (folders.Count > 0) Destinations.SelectedIndex = 0;
-    Status.Text = drives.Count == 0 ? "No optical drive exposed to this app." :
-     folders.Count == 0 ? "No accessible removable storage found." : "Ready to rip a data disc.";
+    if (ModeBox.SelectedIndex == 1) {
+     SourceLabel.Text = "Accessible video volume";
+     var sources = new System.Collections.Generic.List<VideoSource>();
+     foreach (var folder in folders) {
+      try {
+       bool dvd = await folder.TryGetItemAsync("VIDEO_TS") is StorageFolder;
+       bool bd = await folder.TryGetItemAsync("BDMV") is StorageFolder;
+       if (dvd || bd) sources.Add(new VideoSource {
+        Root = folder, Name = folder.Name + "  •  " + (bd ? "Blu-ray" : "DVD-Video")
+       });
+      } catch (Exception) { }
+     }
+     Drives.ItemsSource = sources;
+     if (sources.Count > 0) {
+      Drives.SelectedIndex = 0;
+      if (folders.Count > 1)
+       for (int i=0;i<folders.Count;i++)
+        if (!SameFolder(sources[0].Root, folders[i])) { Destinations.SelectedIndex=i; break; }
+     }
+     Status.Text = sources.Count == 0
+      ? "Xbox exposed no VIDEO_TS or BDMV volume to this app."
+      : "Choose a different USB destination. Encrypted video is unsupported.";
+    } else {
+     SourceLabel.Text = "Optical drive";
+     var drives = await DeviceInformation.FindAllAsync(OpticalReader.Selector);
+     Drives.ItemsSource = drives.ToArray();
+     if (drives.Count > 0) Drives.SelectedIndex = 0;
+     Status.Text = drives.Count == 0 ? "No optical drive exposed to this app." :
+      folders.Count == 0 ? "No accessible removable storage found." : "Ready to rip a data disc.";
+    }
    } catch (Exception ex) { Status.Text = "Device scan failed: " + ex.Message; }
+  }
+  static bool SameFolder(StorageFolder a, StorageFolder b) {
+   if (!string.IsNullOrEmpty(a.Path) && !string.IsNullOrEmpty(b.Path))
+    return string.Equals(a.Path,b.Path,StringComparison.OrdinalIgnoreCase);
+   return string.Equals(a.Name,b.Name,StringComparison.OrdinalIgnoreCase);
+  }
+  async void ModeChanged(object sender, SelectionChangedEventArgs e) {
+   if (ready && cancellation == null) await RefreshAsync();
   }
   async void RefreshClick(object sender, RoutedEventArgs e) { await RefreshAsync(); }
   void SetBusy(bool busy) {
-   Drives.IsEnabled = Destinations.IsEnabled = ImageName.IsEnabled = !busy;
+   ModeBox.IsEnabled = Drives.IsEnabled = Destinations.IsEnabled = ImageName.IsEnabled = !busy;
    RefreshButton.IsEnabled = StartButton.IsEnabled = !busy; CancelButton.IsEnabled = busy;
   }
   void CancelClick(object sender, RoutedEventArgs e) { cancellation?.Cancel(); }
   async void StartClick(object sender, RoutedEventArgs e) {
    var drive = Drives.SelectedItem as DeviceInformation;
    var folder = Destinations.SelectedItem as StorageFolder;
-   if (drive == null || folder == null) { Status.Text = "Select a drive and destination first."; return; }
+   var video = Drives.SelectedItem as VideoSource;
+   bool videoMode = ModeBox.SelectedIndex == 1;
+   if (folder == null || (videoMode ? video == null : drive == null)) {
+    Status.Text = "Select a source and destination first."; return;
+   }
+   if (videoMode && SameFolder(video.Root, folder)) {
+    Status.Text = "Choose a different destination from the source volume."; return;
+   }
    string name = (ImageName.Text ?? "").Trim();
    if (name.EndsWith(".iso", StringComparison.OrdinalIgnoreCase)) name = name.Substring(0,name.Length-4);
    if (string.IsNullOrWhiteSpace(name) || name == "." || name == ".." ||
@@ -48,8 +93,22 @@ namespace CrowRipper {
    cancellation = new CancellationTokenSource();
    SetBusy(true); Progress.Value = 0;
    try {
+    if (videoMode) {
+     Status.Text = "Scanning video folders…";
+     var clock = Stopwatch.StartNew();
+     var copy = new VideoBackup();
+     string result = await copy.CopyAsync(video.Root, folder, name, (done,total) => {
+      Progress.Value = total > 0 ? 100.0 * done / total : 0;
+      double rate = done / Math.Max(clock.Elapsed.TotalSeconds,0.01) / 1048576;
+      Status.Text = string.Format("{0:F1}%  •  {1:F1} MiB/s", Progress.Value, rate);
+     }, cancellation.Token);
+     Progress.Value = 100;
+     Status.Text = "Folder backup complete: " + result + ". Playback has not been verified.";
+     return;
+    }
     Status.Text = "Opening optical drive…";
     using (var reader = await OpticalReader.OpenAsync(drive)) {
+     await reader.CheckDvdProtectionAsync();
      long sectors = await reader.GetSectorCountAsync();
      cancellation.Token.ThrowIfCancellationRequested();
      partial = await folder.CreateFileAsync(Guid.NewGuid().ToString("N") + ".partial.iso", CreationCollisionOption.FailIfExists);
