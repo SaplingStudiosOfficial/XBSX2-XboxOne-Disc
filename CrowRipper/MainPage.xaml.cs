@@ -168,7 +168,7 @@ namespace CrowRipper {
       cancellation.Token.ThrowIfCancellationRequested();
       partial = await folder.CreateFileAsync(Guid.NewGuid().ToString("N") + ".partial.mpg", CreationCollisionOption.FailIfExists);
       var timer = Stopwatch.StartNew();
-      long lastUi=-250;
+      long lastMovieUi=-250;
       using (var stream = await partial.OpenStreamForWriteAsync()) {
        Task pending=Task.CompletedTask;
        try {
@@ -179,8 +179,8 @@ namespace CrowRipper {
          await pending;
          pending=stream.WriteAsync(chunk,0,chunk.Length,cancellation.Token);
          if(!reader.PipelineWrites) await pending;
-         if(timer.ElapsedMilliseconds-lastUi>=250) {
-          lastUi=timer.ElapsedMilliseconds;
+         if(timer.ElapsedMilliseconds-lastMovieUi>=250) {
+          lastMovieUi=timer.ElapsedMilliseconds;
           Progress.Value=100.0*plan.ProcessedSectors/plan.TotalSectors;
           Status.Text=string.Format("{0:F1}%  •  {1}  •  {2} KiB reads  •  {3} retries",
            Progress.Value,plan.Description,reader.CurrentReadSectors*2,reader.ReadRetries);
