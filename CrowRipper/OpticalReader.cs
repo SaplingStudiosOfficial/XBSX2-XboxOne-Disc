@@ -9,7 +9,7 @@ using Windows.Security.Cryptography;
 namespace CrowRipper {
  // Windows x64 SCSI_PASS_THROUGH with inline sense and data buffers.
  // Device access is subject to the console's device broker and driver policy.
- sealed class OpticalReader : IDisposable {
+ sealed partial class OpticalReader : IDisposable {
   public static readonly string Selector = CustomDevice.GetDeviceSelector(
    new Guid("53F56308-B6BF-11D0-94F2-00A0C91EFB8B"));
   const int Header = 56, Sense = 32, Data = Header + Sense;
@@ -51,9 +51,10 @@ namespace CrowRipper {
    } catch (Exception) { }
    return "--";
   }
-  async Task<byte[]> CommandAsync(byte[] cdb, int size) {
+  async Task<byte[]> CommandAsync(byte[] cdb, int size, byte[] outgoing = null) {
    var b = new byte[checked(Data + size)];
-   U16(b,0,Header); b[6]=(byte)cdb.Length; b[7]=Sense; b[8]=1;
+   U16(b,0,Header); b[6]=(byte)cdb.Length; b[7]=Sense; b[8]=(byte)(size == 0 ? 2 : outgoing == null ? 1 : 0);
+   if (outgoing != null) { if (outgoing.Length != size) throw new ArgumentException("Invalid outgoing length."); Array.Copy(outgoing,0,b,Data,size); }
    U32(b,12,(uint)size); U32(b,16,30); U32(b,24,Data); U32(b,32,Header);
    Array.Copy(cdb,0,b,36,cdb.Length);
    var input = CryptographicBuffer.CreateFromByteArray(b);
@@ -78,8 +79,9 @@ namespace CrowRipper {
    if (available >= 3 && result[2] != 0) throw new IOException("SCSI command rejected." + detail);
    if (available < Header) throw new IOException("Short SCSI header." + detail);
    uint actual = BitConverter.ToUInt32(result,12);
-   if (available < Data + size || actual != size)
+   if ((outgoing == null && available < Data + size) || actual != size)
     throw new IOException("Incomplete SCSI response, transfer=" + actual + "." + detail);
+   if (outgoing != null || size == 0) return new byte[0];
    var payload = new byte[size]; Array.Copy(result,Data,payload,0,size); return payload;
   }
   // Test session allocation only. Always release the grant without reading keys.
