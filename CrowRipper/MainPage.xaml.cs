@@ -92,14 +92,14 @@ namespace CrowRipper {
   }
   async void ModeChanged(object sender, SelectionChangedEventArgs e) {
    if (ready && cancellation == null) {
-    SubtitleBox.Visibility = InspectButton.Visibility = ModeBox.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+    StereoBox.Visibility = SubtitleBox.Visibility = InspectButton.Visibility = ModeBox.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
     ProfileLabel.Visibility = ReadProfile.Visibility = ModeBox.SelectedIndex == 1 ? Visibility.Collapsed : Visibility.Visible;
     await RefreshAsync();
    }
   }
   async void RefreshClick(object sender, RoutedEventArgs e) { await RefreshAsync(); }
   void SetBusy(bool busy) {
-   ModeBox.IsEnabled = Drives.IsEnabled = Destinations.IsEnabled = ImageName.IsEnabled = SubtitleBox.IsEnabled = ReadProfile.IsEnabled = InspectButton.IsEnabled = !busy;
+   ModeBox.IsEnabled = Drives.IsEnabled = Destinations.IsEnabled = ImageName.IsEnabled = StereoBox.IsEnabled = SubtitleBox.IsEnabled = ReadProfile.IsEnabled = InspectButton.IsEnabled = !busy;
    RefreshButton.IsEnabled = StartButton.IsEnabled = DiagnosticButton.IsEnabled = AuthButton.IsEnabled = !busy; CancelButton.IsEnabled = busy;
   }
   async void InspectClick(object sender, RoutedEventArgs e) {
@@ -113,7 +113,7 @@ namespace CrowRipper {
     using(var reader=await OpticalReader.OpenAsync(drive)) {
      reader.ConfigureReadProfile(ReadProfile.SelectedIndex);
      await reader.PrepareBackupAsync();
-     var plan=await reader.PrepareMovieAsync(SubtitleBox.IsChecked==true);
+     var plan=await reader.PrepareMovieAsync(SubtitleBox.IsChecked==true,StereoBox.IsChecked==true);
      double bytes=plan.TotalSectors*2048.0;
      Status.Text=string.Format("{0}  •  English {1}  •  {2} subtitle streams\nPlanned movie reads {3:F2} GB ({4:F2} GiB). Metadata and retries add to this.",
       plan.Description,plan.AudioDescription,plan.SubtitleCount,bytes/1000000000.0,bytes/1073741824.0);
@@ -209,7 +209,7 @@ namespace CrowRipper {
      await reader.PrepareBackupAsync();
      if (movieMode) {
       Status.Text = "Selecting the longest supported DVD title…";
-      var plan = await reader.PrepareMovieAsync(SubtitleBox.IsChecked == true);
+      var plan = await reader.PrepareMovieAsync(SubtitleBox.IsChecked == true,StereoBox.IsChecked == true);
       cancellation.Token.ThrowIfCancellationRequested();
       partial = await folder.CreateFileAsync(Guid.NewGuid().ToString("N") + ".partial.mpg", CreationCollisionOption.FailIfExists);
       reader.BeginTransfer();

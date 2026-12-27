@@ -27,6 +27,7 @@
      <ComboBox x:Name="Drives" HorizontalAlignment="Stretch" DisplayMemberPath="Name"/>
      <TextBlock Text="USB destination" FontSize="17"/>
      <ComboBox x:Name="Destinations" HorizontalAlignment="Stretch" DisplayMemberPath="Name"/>
+     <CheckBox x:Name="StereoBox" Content="Include English stereo track when available" IsChecked="True" Visibility="Collapsed"/>
      <CheckBox x:Name="SubtitleBox" Content="Include English subtitles" IsChecked="True" Visibility="Collapsed"/>
      <Button x:Name="InspectButton" Content="Inspect movie and read size" Click="InspectClick" Visibility="Collapsed"/>
      <TextBlock Text="Output name" FontSize="17"/>

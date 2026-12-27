@@ -130,9 +130,13 @@ namespace CrowRipper {
     default: return -1;
    }
   }
-  static void SelectMovieStreams(TitleCandidate title,MoviePlan plan,bool subtitles) {
+  static string AudioCodec(int format) {
+   return format==4 ? "LPCM" : format==6 ? "DTS" : format==0 ? "AC-3" : "MPEG audio";
+  }
+  static void SelectMovieStreams(TitleCandidate title,MoviePlan plan,bool subtitles,bool stereo) {
    var b=title.Ifo; int pgc=title.Pgc;
    int chosen=-1, best=-1, channels=0, chosenFormat=-1;
+   int stereoId=-1, stereoScore=-1, stereoFormat=-1, stereoChannels=0;
    int audioCount=Math.Min(8,(int)b[0x203]);
    for(int i=0;i<audioCount;i++) {
     int attr=0x204+i*8, control=pgc+12+i*2;
@@ -145,11 +149,26 @@ namespace CrowRipper {
     int codecRank=format==4 ? 4 : format==6 ? 3 : format==0 ? 2 : 1;
     int score=channelCount*100+codecRank*10+(extension==1 ? 1 : 0);
     if(score>best) { best=score; chosen=id; channels=channelCount; chosenFormat=format; }
+    // Preserve an authored English mono/stereo track when available.
+    // Prefer PCM or MPEG audio for the additional compatibility track.
+    if(channelCount<=2) {
+     int compatibility=format==4 ? 4 : format==2 || format==3 ? 3 : format==0 ? 2 : 1;
+     int stereoRank=compatibility*100+channelCount*10+(extension==1 ? 1 : 0);
+     if(stereoRank>stereoScore) {
+      stereoScore=stereoRank; stereoId=id; stereoFormat=format; stereoChannels=channelCount;
+     }
+    }
    }
    if(chosen<0) throw new IOException("No supported English main audio stream is identified.");
    plan.Audio.Add(chosen);
-   string codec=chosenFormat==4 ? "LPCM" : chosenFormat==6 ? "DTS" : chosenFormat==0 ? "AC-3" : "MPEG audio";
+   string codec=AudioCodec(chosenFormat);
    plan.AudioDescription=codec + ", " + channels + " channels";
+   if(stereo && stereoId>=0 && stereoId!=chosen) {
+    plan.Audio.Add(stereoId);
+    plan.AudioDescription+=" + " + AudioCodec(stereoFormat) + ", " + stereoChannels + " channels";
+   } else if(stereo && channels>2) {
+    plan.AudioDescription+=" (no separate stereo track found)";
+   }
    if(subtitles) {
     int subCount=Math.Min(32,(int)b[0x255]);
     bool wide=((b[0x200]>>2)&3)==3;
@@ -161,7 +180,7 @@ namespace CrowRipper {
     }
    }
   }
-  public async Task<MoviePlan> PrepareMovieAsync(bool subtitles) {
+  public async Task<MoviePlan> PrepareMovieAsync(bool subtitles,bool stereo) {
    var files=await MovieVideoFilesAsync();
    var vmg=await MovieIfoAsync(files,"VIDEO_TS.IFO");
    if(vmg.Length<0xd0 || Encoding.ASCII.GetString(vmg,0,12)!="DVDVIDEO-VMG")
@@ -183,7 +202,7 @@ namespace CrowRipper {
    }
    if(best==null) throw new IOException("No supported linear DVD title found.");
    var plan=new MoviePlan();
-   SelectMovieStreams(best,plan,subtitles);
+   SelectMovieStreams(best,plan,subtitles,stereo);
    string prefix=string.Format("VTS_{0:D2}_",best.Set);
    var logicalFiles=new List<LogicalVob>();
    ulong logical=0;
