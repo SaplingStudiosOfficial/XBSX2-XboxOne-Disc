@@ -70,7 +70,28 @@ namespace CrowRipper {
   async void RefreshClick(object sender, RoutedEventArgs e) { await RefreshAsync(); }
   void SetBusy(bool busy) {
    ModeBox.IsEnabled = Drives.IsEnabled = Destinations.IsEnabled = ImageName.IsEnabled = !busy;
-   RefreshButton.IsEnabled = StartButton.IsEnabled = !busy; CancelButton.IsEnabled = busy;
+   RefreshButton.IsEnabled = StartButton.IsEnabled = DiagnosticButton.IsEnabled = !busy; CancelButton.IsEnabled = busy;
+  }
+  async void DiagnosticClick(object sender, RoutedEventArgs e) {
+   var drive = Drives.SelectedItem as DeviceInformation;
+   if (drive == null || ModeBox.SelectedIndex != 0) {
+    Status.Text = "Select an optical drive in Disc image mode first."; return;
+   }
+   SetBusy(true);
+   try {
+    Status.Text = "Running read-only drive diagnostics…";
+    using (var reader = await OpticalReader.OpenAsync(drive)) {
+     string report = await reader.DiagnoseAsync();
+     Status.Text = report;
+     var folder = Destinations.SelectedItem as StorageFolder;
+     if (folder != null) {
+      var file = await folder.CreateFileAsync("CrowRipper-diagnostics.txt",CreationCollisionOption.GenerateUniqueName);
+      await FileIO.WriteTextAsync(file,report);
+      Status.Text += "\nSaved to USB: " + file.Name;
+     }
+    }
+   } catch (Exception ex) { Status.Text += "\nDiagnostics failed: " + ex.Message; }
+   finally { SetBusy(false); }
   }
   void CancelClick(object sender, RoutedEventArgs e) { cancellation?.Cancel(); }
   async void StartClick(object sender, RoutedEventArgs e) {
