@@ -21,6 +21,32 @@ namespace CrowRipper {
    InitializeComponent();
    Loaded += async (s,e) => { ready = true; await RefreshAsync(); };
   }
+  sealed class WriteMeter {
+   long ticks;
+   public double Seconds { get { return (double)Interlocked.Read(ref ticks)/Stopwatch.Frequency; } }
+   public async Task WriteAsync(Stream stream, byte[] bytes, CancellationToken token) {
+    long start=Stopwatch.GetTimestamp();
+    try { await stream.WriteAsync(bytes,0,bytes.Length,token).ConfigureAwait(false); }
+    finally { Interlocked.Add(ref ticks,Stopwatch.GetTimestamp()-start); }
+   }
+   public async Task FlushAsync(Stream stream, CancellationToken token) {
+    long start=Stopwatch.GetTimestamp();
+    try { await stream.FlushAsync(token).ConfigureAwait(false); }
+    finally { Interlocked.Add(ref ticks,Stopwatch.GetTimestamp()-start); }
+   }
+  }
+  async Task SavePerformanceAsync(OpticalReader reader, WriteMeter writes, Stopwatch clock) {
+   try {
+    double seconds=clock.Elapsed.TotalSeconds;
+    string report=string.Format(
+     "CrowRipper transfer performance\nElapsed: {0:F2} s\nDisc data: {1:F2} MiB\nAverage disc throughput: {2:F2} MiB/s\nRead commands: {3}\nRead retries: {4}\nFinal request size: {5} KiB\nManaged buffers: {6}\nDisc reads: {7:F2} s\nCSS processing and title keys: {8:F2} s\nMovie filtering: {9:F2} s\nUSB writes and flush: {10:F2} s\nStage times may overlap. Metadata preparation is excluded.\n",
+     seconds,reader.ReadBytes/1048576.0,reader.ReadBytes/1048576.0/Math.Max(seconds,0.001),
+     reader.ReadCommands,reader.ReadRetries,reader.CurrentReadSectors*2,reader.UsingFastBuffers,
+     reader.ReadSeconds,reader.CssSeconds,reader.FilterSeconds,writes.Seconds);
+    var file=await ApplicationData.Current.LocalFolder.CreateFileAsync("CrowRipper-performance.txt",CreationCollisionOption.ReplaceExisting);
+    await FileIO.WriteTextAsync(file,report);
+   } catch(Exception ex) { Debug.WriteLine("Performance report unavailable: " + ex.Message); }
+  }
   async Task RefreshAsync() {
    try {
     Status.Text = "Scanning devices…";
@@ -186,6 +212,8 @@ namespace CrowRipper {
       var plan = await reader.PrepareMovieAsync(SubtitleBox.IsChecked == true);
       cancellation.Token.ThrowIfCancellationRequested();
       partial = await folder.CreateFileAsync(Guid.NewGuid().ToString("N") + ".partial.mpg", CreationCollisionOption.FailIfExists);
+      reader.BeginTransfer();
+      var writes=new WriteMeter();
       var timer = Stopwatch.StartNew();
       long lastMovieUi=-250;
       using (var stream = await partial.OpenStreamForWriteAsync()) {
@@ -196,7 +224,7 @@ namespace CrowRipper {
          var chunk=await reader.ReadMovieChunkAsync(plan);
          if(chunk==null) break;
          await pending;
-         pending=stream.WriteAsync(chunk,0,chunk.Length,cancellation.Token);
+         pending=writes.WriteAsync(stream,chunk,cancellation.Token);
          if(!reader.PipelineWrites) await pending;
          if(timer.ElapsedMilliseconds-lastMovieUi>=250) {
           lastMovieUi=timer.ElapsedMilliseconds;
@@ -207,9 +235,11 @@ namespace CrowRipper {
         }
        } finally { await pending; }
        var endCode=new byte[]{0,0,1,0xb9};
-       await stream.WriteAsync(endCode,0,endCode.Length,cancellation.Token);
-       await stream.FlushAsync(cancellation.Token);
+       await writes.WriteAsync(stream,endCode,cancellation.Token);
+       await writes.FlushAsync(stream,cancellation.Token);
       }
+      timer.Stop();
+      await SavePerformanceAsync(reader,writes,timer);
       cancellation.Token.ThrowIfCancellationRequested();
       await partial.RenameAsync(name + ".mpg", NameCollisionOption.GenerateUniqueName);
       Status.Text = "Movie export complete: " + partial.Name + ". Check playback and subtitles in your player.";
@@ -219,6 +249,8 @@ namespace CrowRipper {
      long sectors = await reader.GetSectorCountAsync();
      cancellation.Token.ThrowIfCancellationRequested();
      partial = await folder.CreateFileAsync(Guid.NewGuid().ToString("N") + ".partial.iso", CreationCollisionOption.FailIfExists);
+     reader.BeginTransfer();
+     var writes=new WriteMeter();
      var clock=Stopwatch.StartNew();
      long lastUi=-250;
      using (var stream=await partial.OpenStreamForWriteAsync()) {
@@ -227,10 +259,10 @@ namespace CrowRipper {
       try {
        while(lba<sectors) {
         cancellation.Token.ThrowIfCancellationRequested();
-        ushort count=(ushort)Math.Min((long)reader.TransferSectors,sectors-lba);
+        ushort count=(ushort)Math.Min((long)reader.ChunkSectors,sectors-lba);
         var bytes=await reader.ReadBackupAsync(checked((uint)lba),count);
         await pending;
-        pending=stream.WriteAsync(bytes,0,bytes.Length,cancellation.Token);
+        pending=writes.WriteAsync(stream,bytes,cancellation.Token);
         if(!reader.PipelineWrites) await pending;
         lba+=count;
         if(clock.ElapsedMilliseconds-lastUi>=250) {
@@ -242,8 +274,10 @@ namespace CrowRipper {
         }
        }
       } finally { await pending; }
-      await stream.FlushAsync(cancellation.Token);
+      await writes.FlushAsync(stream,cancellation.Token);
      }
+     clock.Stop();
+     await SavePerformanceAsync(reader,writes,clock);
     }
     cancellation.Token.ThrowIfCancellationRequested();
     await partial.RenameAsync(name + ".iso", NameCollisionOption.GenerateUniqueName);
