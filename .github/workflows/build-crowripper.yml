@@ -1,6 +1,11 @@
 name: Build CrowRipper Xbox
 on:
   workflow_dispatch:
+  push:
+    branches: [crowripper-build]
+    paths:
+      - 'CrowRipper/**'
+      - '.github/workflows/build-crowripper.yml'
 permissions:
   contents: read
 jobs:
@@ -41,6 +46,27 @@ jobs:
           Export-Certificate -Cert $cert -FilePath output/CrowRipper.cer | Out-Null
           "CROW_PFX=$pfx" >> $env:GITHUB_ENV
           "CROW_PWD=$password" >> $env:GITHUB_ENV
+      - name: Check out pinned libdvdcss source
+        uses: actions/checkout@v4
+        with:
+          repository: xbmc/libdvdcss
+          ref: 84a7ba82a31f4ac73d93de108ee8eaa2d250cf5e
+          path: libdvdcss-upstream
+          persist-credentials: false
+      - name: Build experimental CSS adapter
+        shell: pwsh
+        run: |
+          ./CrowRipper/Native/build-crowcss.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Native adapter build failed" }
+      - name: Package corresponding source
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'CrowRipper-source'
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item CrowRipper (Join-Path $stage 'CrowRipper') -Recurse
+          Copy-Item libdvdcss-upstream/src (Join-Path $stage 'libdvdcss-src') -Recurse
+          Copy-Item libdvdcss-upstream/COPYING (Join-Path $stage 'COPYING.libdvdcss')
+          Compress-Archive -Path "$stage/*" -DestinationPath output/CrowRipper-source.zip
       - name: Build signed x64 package
         shell: pwsh
         run: |
