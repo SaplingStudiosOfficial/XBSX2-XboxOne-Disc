@@ -14,12 +14,14 @@
      <ComboBox x:Name="ModeBox" HorizontalAlignment="Stretch" SelectedIndex="0" SelectionChanged="ModeChanged">
       <ComboBoxItem Content="Disc image (ISO)"/>
       <ComboBoxItem Content="Video folders"/>
+      <ComboBoxItem Content="Movie only (English MPG)"/>
      </ComboBox>
      <TextBlock x:Name="SourceLabel" Text="Optical drive" FontSize="17"/>
      <ComboBox x:Name="Drives" HorizontalAlignment="Stretch" DisplayMemberPath="Name"/>
      <TextBlock Text="USB destination" FontSize="17"/>
      <ComboBox x:Name="Destinations" HorizontalAlignment="Stretch" DisplayMemberPath="Name"/>
-     <TextBlock Text="Image name" FontSize="17"/>
+     <CheckBox x:Name="SubtitleBox" Content="Include English subtitles" Visibility="Collapsed"/>
+     <TextBlock Text="Output name" FontSize="17"/>
      <TextBox x:Name="ImageName" Text="Disc" MaxLength="80"/>
      <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,8,0,0">
       <Button x:Name="RefreshButton" Content="Refresh" Click="RefreshClick"/>
