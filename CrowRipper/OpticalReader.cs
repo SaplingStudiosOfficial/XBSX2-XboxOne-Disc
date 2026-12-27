@@ -82,6 +82,53 @@ namespace CrowRipper {
     throw new IOException("Incomplete SCSI response, transfer=" + actual + "." + detail);
    var payload = new byte[size]; Array.Copy(result,Data,payload,0,size); return payload;
   }
+  public async Task<string> DiagnoseAsync() {
+   var report = new System.Text.StringBuilder();
+   report.AppendLine("CrowRipper optical diagnostics");
+   var probes = new System.Collections.Generic.List<(string Name, byte[] Cdb, int Size)> {
+    ("Get configuration", new byte[]{0x46,0,0,0,0,0,0,0,8,0}, 8),
+    ("Read capacity", new byte[]{0x25,0,0,0,0,0,0,0,0,0}, 8),
+    ("Read DVD copyright information", new byte[]{0xad,0,0,0,0,0,0,1,0,8,0,0}, 8),
+    ("Read sector 0", new byte[]{0x28,0,0,0,0,0,0,0,1,0}, 2048),
+    ("Read sector 432", new byte[]{0x28,0,0,0,1,0xb0,0,0,1,0}, 2048)
+   };
+   foreach (var probe in probes) {
+    try {
+     var b = new byte[Data + probe.Size];
+     U16(b,0,Header); b[6]=(byte)probe.Cdb.Length; b[7]=Sense; b[8]=1;
+     U32(b,12,(uint)probe.Size); U32(b,16,30); U32(b,24,Data); U32(b,32,Header);
+     Array.Copy(probe.Cdb,0,b,36,probe.Cdb.Length);
+     var input = CryptographicBuffer.CreateFromByteArray(b);
+     var output = CryptographicBuffer.CreateFromByteArray(new byte[b.Length]);
+     uint returned = await device.SendIOControlAsync(control,input,output);
+     CryptographicBuffer.CopyToByteArray(output,out byte[] response);
+     int available = (int)Math.Min((long)returned,response.Length);
+     string status = available >= 3 ? response[2].ToString("X2") : "--";
+     string transfer = available >= 16 ? BitConverter.ToUInt32(response,12).ToString() : "--";
+     string sense = "--";
+     if (available >= Header+4) {
+      int format = response[Header] & 0x7f;
+      if ((format == 0x70 || format == 0x71) && available >= Header+14)
+       sense = (response[Header+2]&15).ToString("X2") + "/" +
+        response[Header+12].ToString("X2") + "/" + response[Header+13].ToString("X2");
+      else if (format == 0x72 || format == 0x73)
+       sense = (response[Header+1]&15).ToString("X2") + "/" +
+        response[Header+2].ToString("X2") + "/" + response[Header+3].ToString("X2");
+     }
+     report.AppendLine(probe.Name + " returned=" + returned + "/" + b.Length +
+      " status=" + status + " transfer=" + transfer + " sense=" + sense);
+     if (status == "02" && sense == "--")
+      report.AppendLine("  Request sense: " + await RequestSenseAsync());
+     if (status == "00" && available >= Data+8 && probe.Name == "Get configuration")
+      report.AppendLine("  Profile=" + ((response[Data+6]<<8)|response[Data+7]).ToString("X4"));
+     if (status == "00" && available >= Data+8 && probe.Name == "Read DVD copyright information")
+      report.AppendLine("  Copyright type=" + response[Data+4].ToString("X2"));
+    } catch (Exception ex) {
+     report.AppendLine(probe.Name + " failed HRESULT=0x" + ex.HResult.ToString("X8") + " " + ex.Message);
+    }
+   }
+   return report.ToString();
+  }
   public async Task CheckDvdProtectionAsync() {
    byte[] config;
    try {
