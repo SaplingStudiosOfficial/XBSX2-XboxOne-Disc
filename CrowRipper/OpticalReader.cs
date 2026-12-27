@@ -209,6 +209,6 @@ namespace CrowRipper {
    cdb[7]=(byte)(sectors>>8); cdb[8]=(byte)sectors;
    return CommandAsync(cdb,checked(sectors*2048));
   }
-  public void Dispose() { device = null; }
+  public void Dispose() { ClearMovieKeys(); device = null; }
  }
 }
