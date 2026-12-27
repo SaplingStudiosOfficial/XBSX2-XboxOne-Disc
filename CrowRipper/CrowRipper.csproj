@@ -33,6 +33,7 @@
     <Compile Include="OpticalReader.cs" />
     <Compile Include="DvdAuth.cs" />
     <Compile Include="DvdBackup.cs" />
+    <Compile Include="MovieExport.cs" />
     <Content Include="CrowCss.dll" />
     <Content Include="Native\COPYING.libdvdcss" />
     <Compile Include="VideoBackup.cs" />
