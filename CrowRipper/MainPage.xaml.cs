@@ -66,15 +66,34 @@ namespace CrowRipper {
   }
   async void ModeChanged(object sender, SelectionChangedEventArgs e) {
    if (ready && cancellation == null) {
-    SubtitleBox.Visibility = ModeBox.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+    SubtitleBox.Visibility = InspectButton.Visibility = ModeBox.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
     ProfileLabel.Visibility = ReadProfile.Visibility = ModeBox.SelectedIndex == 1 ? Visibility.Collapsed : Visibility.Visible;
     await RefreshAsync();
    }
   }
   async void RefreshClick(object sender, RoutedEventArgs e) { await RefreshAsync(); }
   void SetBusy(bool busy) {
-   ModeBox.IsEnabled = Drives.IsEnabled = Destinations.IsEnabled = ImageName.IsEnabled = SubtitleBox.IsEnabled = ReadProfile.IsEnabled = !busy;
+   ModeBox.IsEnabled = Drives.IsEnabled = Destinations.IsEnabled = ImageName.IsEnabled = SubtitleBox.IsEnabled = ReadProfile.IsEnabled = InspectButton.IsEnabled = !busy;
    RefreshButton.IsEnabled = StartButton.IsEnabled = DiagnosticButton.IsEnabled = AuthButton.IsEnabled = !busy; CancelButton.IsEnabled = busy;
+  }
+  async void InspectClick(object sender, RoutedEventArgs e) {
+   var drive=Drives.SelectedItem as DeviceInformation;
+   if(drive==null || ModeBox.SelectedIndex!=2) {
+    Status.Text="Select a drive and Movie only first."; return;
+   }
+   SetBusy(true);
+   try {
+    Status.Text="Reading DVD title and stream metadata…";
+    using(var reader=await OpticalReader.OpenAsync(drive)) {
+     reader.ConfigureReadProfile(ReadProfile.SelectedIndex);
+     await reader.PrepareBackupAsync();
+     var plan=await reader.PrepareMovieAsync(SubtitleBox.IsChecked==true);
+     double bytes=plan.TotalSectors*2048.0;
+     Status.Text=string.Format("{0}  •  English {1}  •  {2} subtitle streams\nPlanned movie reads {3:F2} GB ({4:F2} GiB). Metadata and retries add to this.",
+      plan.Description,plan.AudioDescription,plan.SubtitleCount,bytes/1000000000.0,bytes/1073741824.0);
+    }
+   } catch(Exception ex) { Status.Text="Movie inspection failed: " + ex.Message; }
+   finally { SetBusy(false); }
   }
   async void AuthClick(object sender, RoutedEventArgs e) {
    var drive = Drives.SelectedItem as DeviceInformation;
