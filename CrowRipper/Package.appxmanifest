@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+ xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+ IgnorableNamespaces="uap">
+ <Identity Name="CrowRipper.Dev" Publisher="CN=CrowRipperDev" Version="1.0.0.0" />
+ <Properties><DisplayName>CrowRipper</DisplayName><PublisherDisplayName>CrowRipper</PublisherDisplayName><Logo>Assets\StoreLogo.png</Logo></Properties>
+ <Dependencies><TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.17763.0" MaxVersionTested="10.0.19041.0" /></Dependencies>
+ <Resources><Resource Language="en-us" /></Resources>
+ <Applications><Application Id="App" Executable="$targetnametoken$.exe" EntryPoint="CrowRipper.App">
+ <uap:VisualElements DisplayName="CrowRipper" Description="Optical disc image copier" BackgroundColor="#101827" Square150x150Logo="Assets\Square150.png" Square44x44Logo="Assets\Square44.png">
+ <uap:SplashScreen Image="Assets\Splash.png" BackgroundColor="#101827" />
+ </uap:VisualElements>
+ <Extensions><uap:Extension Category="windows.fileTypeAssociation"><uap:FileTypeAssociation Name="crowripperiso">
+ <uap:DisplayName>Disc image</uap:DisplayName><uap:SupportedFileTypes><uap:FileType>.iso</uap:FileType></uap:SupportedFileTypes>
+ </uap:FileTypeAssociation></uap:Extension></Extensions>
+ </Application></Applications>
+ <Capabilities>
+ <uap:Capability Name="removableStorage" />
+ <DeviceCapability Name="optical" />
+ </Capabilities>
+</Package>
