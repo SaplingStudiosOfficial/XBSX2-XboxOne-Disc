@@ -66,7 +66,28 @@ namespace CrowRipper {
     throw new IOException("Only 2048-byte data discs within READ(10) capacity are supported.");
    return (long)last + 1;
   }
-  public Task<byte[]> ReadAsync(uint lba, ushort sectors) {
+  int maxReadSectors = 32;
+  public async Task<byte[]> ReadAsync(uint lba, ushort sectors) {
+   var data = new byte[checked(sectors * 2048)];
+   int done = 0;
+   while (done < sectors) {
+    int count = Math.Min(maxReadSectors, sectors - done);
+    uint current = checked(lba + (uint)done);
+    try {
+     var block = await ReadBlockAsync(current, (ushort)count);
+     Array.Copy(block, 0, data, done * 2048, block.Length);
+     done += count;
+    } catch (Exception ex) {
+     if (maxReadSectors > 1) {
+      maxReadSectors = maxReadSectors > 8 ? 8 : 1;
+      continue;
+     }
+     throw new IOException("Read failed at sector " + current + ". " + ex.Message, ex);
+    }
+   }
+   return data;
+  }
+  Task<byte[]> ReadBlockAsync(uint lba, ushort sectors) {
    var cdb = new byte[10]; cdb[0]=0x28;
    cdb[2]=(byte)(lba>>24); cdb[3]=(byte)(lba>>16);
    cdb[4]=(byte)(lba>>8); cdb[5]=(byte)lba;
