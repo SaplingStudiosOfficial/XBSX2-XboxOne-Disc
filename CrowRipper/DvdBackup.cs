@@ -138,20 +138,7 @@ namespace CrowRipper {
    if((entry.Flags&0x80)!=0) throw new IOException("Multi-extent ISO files are unsupported: " + entry.Name);
   }
   async Task FindVobsAsync() {
-   IsoEntry root=null;
-   for(uint lba=16;lba<32;lba++) {
-    var sector=await ReadAsync(lba,1);
-    if(Encoding.ASCII.GetString(sector,1,5)!="CD001" || sector[6]!=1) continue;
-    if(sector[0]==1) { root=IsoRecord(sector,156,2048); break; }
-    if(sector[0]==255) break;
-   }
-   if(root==null) throw new IOException("Protected DVD requires an ISO 9660 directory bridge. UDF-only discs are unsupported.");
-   RequireSingleExtent(root);
-   var rootEntries=await ReadIsoDirectoryAsync(root.Start,root.Length);
-   IsoEntry video=rootEntries.Find(e=>string.Equals(e.Name,"VIDEO_TS",StringComparison.OrdinalIgnoreCase) && (e.Flags&2)!=0);
-   if(video==null) throw new IOException("VIDEO_TS directory missing from ISO 9660.");
-   RequireSingleExtent(video);
-   var files=await ReadIsoDirectoryAsync(video.Start,video.Length);
+   var files=await MovieVideoFilesAsync();
    foreach(var file in files) {
     if((file.Flags&2)!=0 || !file.Name.EndsWith(".VOB",StringComparison.OrdinalIgnoreCase)) continue;
     RequireSingleExtent(file);
