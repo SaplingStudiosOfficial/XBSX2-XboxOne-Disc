@@ -29,6 +29,28 @@ namespace CrowRipper {
   static uint Be32(byte[] b, int p) {
    return ((uint)b[p]<<24)|((uint)b[p+1]<<16)|((uint)b[p+2]<<8)|b[p+3];
   }
+  async Task<string> RequestSenseAsync() {
+   try {
+    const int size = 18;
+    var b = new byte[Data + size];
+    U16(b,0,Header); b[6]=6; b[7]=Sense; b[8]=1;
+    U32(b,12,size); U32(b,16,30); U32(b,24,Data); U32(b,32,Header);
+    b[36]=0x03; b[40]=size;
+    var input = CryptographicBuffer.CreateFromByteArray(b);
+    var output = CryptographicBuffer.CreateFromByteArray(new byte[b.Length]);
+    uint n = await device.SendIOControlAsync(control, input, output);
+    CryptographicBuffer.CopyToByteArray(output, out byte[] response);
+    if (n < Data + 4 || response.Length < Data + 4 || response[2] != 0) return "--";
+    int format = response[Data] & 0x7f;
+    if ((format == 0x70 || format == 0x71) && n >= Data + 14 && response.Length >= Data + 14)
+     return (response[Data+2] & 15).ToString("X2") + "/" +
+      response[Data+12].ToString("X2") + "/" + response[Data+13].ToString("X2");
+    if (format == 0x72 || format == 0x73)
+     return (response[Data+1] & 15).ToString("X2") + "/" +
+      response[Data+2].ToString("X2") + "/" + response[Data+3].ToString("X2");
+   } catch (Exception) { }
+   return "--";
+  }
   async Task<byte[]> CommandAsync(byte[] cdb, int size) {
    var b = new byte[checked(Data + size)];
    U16(b,0,Header); b[6]=(byte)cdb.Length; b[7]=Sense; b[8]=1;
@@ -50,10 +72,11 @@ namespace CrowRipper {
      sense = (result[Header+1] & 15).ToString("X2") + "/" +
       result[Header+2].ToString("X2") + "/" + result[Header+3].ToString("X2");
    }
+   if (available >= 3 && result[2] == 2 && sense == "--") sense = await RequestSenseAsync();
    string detail = " CDB=" + cdb[0].ToString("X2") + " bytes=" + returned +
     "/" + (Data + size) + " status=" + status + " sense=" + sense;
+   if (available >= 3 && result[2] != 0) throw new IOException("SCSI command rejected." + detail);
    if (available < Header) throw new IOException("Short SCSI header." + detail);
-   if (result[2] != 0) throw new IOException("SCSI command rejected." + detail);
    uint actual = BitConverter.ToUInt32(result,12);
    if (available < Data + size || actual != size)
     throw new IOException("Incomplete SCSI response, transfer=" + actual + "." + detail);
