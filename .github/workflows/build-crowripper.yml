@@ -1,6 +1,11 @@
 name: Build CrowRipper Xbox
 on:
   workflow_dispatch:
+  push:
+    branches: [crowripper-build]
+    paths:
+      - 'CrowRipper/**'
+      - '.github/workflows/build-crowripper.yml'
 permissions:
   contents: read
 jobs:
