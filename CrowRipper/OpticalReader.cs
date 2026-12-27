@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Diagnostics;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading;
 using System.Threading.Tasks;
 using Windows.Devices.Custom;
@@ -14,6 +16,8 @@ namespace CrowRipper {
    new Guid("53F56308-B6BF-11D0-94F2-00A0C91EFB8B"));
   const int Header = 56, Sense = 32, Data = Header + Sense;
   CustomDevice device;
+  byte[] fastInput, fastOutput;
+  bool useFastBuffers=true;
   readonly IOControlCode control = new IOControlCode(4, 0x401,
    (IOControlAccessMode)3, (IOControlBufferingMethod)0);
   OpticalReader(CustomDevice device) { this.device = device; }
@@ -52,16 +56,41 @@ namespace CrowRipper {
    return "--";
   }
   async Task<byte[]> CommandAsync(byte[] cdb, int size, byte[] outgoing = null) {
-   var b = new byte[checked(Data + size)];
+   int length=checked(Data+size);
+   bool fast=cdb[0]==0x28 && useFastBuffers;
+   byte[] b;
+   if(fast) {
+    if(fastInput==null || fastInput.Length<length) {
+     fastInput=new byte[length]; fastOutput=new byte[length];
+    }
+    b=fastInput; Array.Clear(b,0,Data);
+   } else b=new byte[length];
    U16(b,0,Header); b[6]=(byte)cdb.Length; b[7]=Sense; b[8]=(byte)(size == 0 ? 2 : outgoing == null ? 1 : 0);
    if (outgoing != null) { if (outgoing.Length != size) throw new ArgumentException("Invalid outgoing length."); Array.Copy(outgoing,0,b,Data,size); }
    U32(b,12,(uint)size); U32(b,16,30); U32(b,24,Data); U32(b,32,Header);
    Array.Copy(cdb,0,b,36,cdb.Length);
-   var input = CryptographicBuffer.CreateFromByteArray(b);
-   var output = CryptographicBuffer.CreateFromByteArray(new byte[b.Length]);
-   uint returned = await device.SendIOControlAsync(control, input, output);
-   CryptographicBuffer.CopyToByteArray(output, out byte[] result);
-   int available = (int)Math.Min((long)returned, result.Length);
+   uint returned;
+   byte[] result;
+   if(fast) {
+    var input=b.AsBuffer(0,length);
+    var output=fastOutput.AsBuffer(0,length);
+    try {
+     returned=await device.SendIOControlAsync(control,input,output);
+    } catch(Exception) {
+     // Some device brokers may reject managed-backed buffers. Retain the
+     // original WinRT allocation path if it succeeds on this device.
+     useFastBuffers=false; fastInput=null; fastOutput=null;
+     try { return await CommandAsync(cdb,size,outgoing).ConfigureAwait(false); }
+     catch { useFastBuffers=true; throw; }
+    }
+    result=fastOutput;
+   } else {
+    var input=CryptographicBuffer.CreateFromByteArray(b);
+    var output=CryptographicBuffer.CreateFromByteArray(new byte[length]);
+    returned=await device.SendIOControlAsync(control,input,output);
+    CryptographicBuffer.CopyToByteArray(output,out result);
+   }
+   int available = (int)Math.Min((long)returned, length);
    string status = available >= 3 ? result[2].ToString("X2") : "--";
    string sense = "--";
    if (available >= Header + 4) {
@@ -182,36 +211,87 @@ namespace CrowRipper {
    return (long)last + 1;
   }
   int maxReadSectors=32, cleanReads;
+  bool autoProfile, tuning, transferStarted;
+  int trialCalls, bestSectors;
+  long trialBytes, trialTicks, readTicks, cssTicks, filterTicks;
+  double bestRate;
   public int TransferSectors { get; private set; } = 32;
   public int CurrentReadSectors { get { return maxReadSectors; } }
+  public int ChunkSectors { get { return maxReadSectors; } }
   public int ReadRetries { get; private set; }
+  public int ReadCommands { get; private set; }
+  public long ReadBytes { get; private set; }
   public bool PipelineWrites { get; private set; }
+  public bool UsingFastBuffers { get { return useFastBuffers; } }
+  public double ReadSeconds { get { return (double)readTicks/Stopwatch.Frequency; } }
+  public double CssSeconds { get { return (double)cssTicks/Stopwatch.Frequency; } }
+  public double FilterSeconds { get { return (double)filterTicks/Stopwatch.Frequency; } }
+  public bool IsTuning { get { return tuning; } }
   public void ConfigureReadProfile(int profile) {
-   TransferSectors=profile==2 ? 8192 : profile==1 ? 256 : 32;
-   PipelineWrites=profile==1 || profile==2;
-   maxReadSectors=TransferSectors; cleanReads=0; ReadRetries=0;
+   autoProfile=profile==2;
+   TransferSectors=profile==3 ? 8192 : autoProfile ? 2048 : profile==1 ? 256 : 32;
+   PipelineWrites=profile>=1;
+   maxReadSectors=autoProfile ? 256 : TransferSectors;
+   cleanReads=0; ReadRetries=0; transferStarted=false; tuning=false;
+  }
+  public void BeginTransfer() {
+   transferStarted=true; tuning=autoProfile;
+   trialCalls=bestSectors=0; trialBytes=trialTicks=0; bestRate=0;
+   readTicks=cssTicks=filterTicks=ReadBytes=0; ReadCommands=ReadRetries=0;
+  }
+  public void RecordCssTicks(long ticks) { if(transferStarted) cssTicks+=ticks; }
+  public void RecordFilterTicks(long ticks) { if(transferStarted) filterTicks+=ticks; }
+  void ObserveRead(int count,long ticks) {
+   if(!tuning || count!=maxReadSectors || ticks<=0) return;
+   trialCalls++; trialBytes+=(long)count*2048; trialTicks+=ticks;
+   if(trialCalls<4 || trialBytes<8L*1024*1024) return;
+   double rate=(double)trialBytes/trialTicks;
+   if(bestSectors==0 || rate>bestRate*1.05) {
+    bestRate=rate; bestSectors=maxReadSectors;
+    if(maxReadSectors<TransferSectors) maxReadSectors=Math.Min(TransferSectors,maxReadSectors*2);
+    else tuning=false;
+   } else {
+    maxReadSectors=bestSectors; tuning=false;
+   }
+   trialCalls=0; trialBytes=trialTicks=0;
+   TrimReadBuffers(maxReadSectors);
+  }
+  void TrimReadBuffers(int sectors) {
+   long limit=Math.Max(65536L,(long)sectors*2048+Data)*2;
+   if(fastInput!=null && fastInput.Length>limit) { fastInput=null; fastOutput=null; }
   }
   public async Task<byte[]> ReadAsync(uint lba, ushort sectors) {
-   var data = new byte[checked(sectors * 2048)];
+   byte[] data=null;
    int done=0, singleRetries=0;
    while(done<sectors) {
     int count=Math.Min(maxReadSectors,sectors-done);
     uint current=checked(lba+(uint)done);
     try {
-     var block=await ReadBlockAsync(current,(ushort)count).ConfigureAwait(false);
-     Array.Copy(block,0,data,done*2048,block.Length);
-     done+=count; singleRetries=0;
-     if(count==maxReadSectors && maxReadSectors<TransferSectors) {
+     long started=Stopwatch.GetTimestamp();
+     byte[] block;
+     try { block=await ReadBlockAsync(current,(ushort)count).ConfigureAwait(false); }
+     finally {
+      long elapsed=Stopwatch.GetTimestamp()-started;
+      if(transferStarted) { readTicks+=elapsed; ReadCommands++; }
+     }
+     long duration=Stopwatch.GetTimestamp()-started;
+     if(transferStarted) { ReadBytes+=(long)count*2048; ObserveRead(count,duration); }
+     if(!autoProfile && count==maxReadSectors && maxReadSectors<TransferSectors) {
       if(++cleanReads>=64) {
        maxReadSectors=Math.Min(TransferSectors,maxReadSectors*2);
        cleanReads=0;
       }
      }
+     if(done==0 && count==sectors) return block;
+     if(data==null) data=new byte[checked(sectors*2048)];
+     Array.Copy(block,0,data,done*2048,block.Length);
+     done+=count; singleRetries=0;
     } catch(Exception ex) when (ex is IOException || ex is System.Runtime.InteropServices.COMException || ex is ArgumentException) {
-     cleanReads=0;
+     cleanReads=0; tuning=false;
      if(count>1) {
       ReadRetries++;
       maxReadSectors=Math.Max(1,Math.Min(maxReadSectors,count/2));
+      TrimReadBuffers(maxReadSectors);
       continue;
      }
      if(singleRetries<2) {
@@ -222,7 +302,7 @@ namespace CrowRipper {
      throw new IOException("Read failed at sector " + current + ". " + ex.Message,ex);
     }
    }
-   return data;
+   return data ?? new byte[0];
   }
   Task<byte[]> ReadBlockAsync(uint lba, ushort sectors) {
    var cdb = new byte[10]; cdb[0]=0x28;
@@ -231,6 +311,6 @@ namespace CrowRipper {
    cdb[7]=(byte)(sectors>>8); cdb[8]=(byte)sectors;
    return CommandAsync(cdb,checked(sectors*2048));
   }
-  public void Dispose() { ClearMovieKeys(); device = null; }
+  public void Dispose() { ClearMovieKeys(); fastInput=null; fastOutput=null; device = null; }
  }
 }
