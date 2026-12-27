@@ -1,6 +1,11 @@
 name: Build CrowRipper Xbox
 on:
   workflow_dispatch:
+  push:
+    branches: [crowripper-build]
+    paths:
+      - 'CrowRipper/**'
+      - '.github/workflows/build-crowripper.yml'
 permissions:
   contents: read
 jobs:
@@ -67,6 +72,30 @@ jobs:
         run: |
           msbuild CrowRipper/CrowRipper.sln /restore /m /p:Configuration=Release /p:Platform=x64 /p:AppxBundle=Never /p:UapAppxPackageBuildMode=SideloadOnly /p:AppxPackageSigningEnabled=true "/p:PackageCertificateKeyFile=$env:CROW_PFX" "/p:PackageCertificatePassword=$env:CROW_PWD" "/p:AppxPackageDir=$pwd\output\packages\"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify package and collect x64 dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = Get-ChildItem output/packages -Recurse -Filter '*.msix' | Select-Object -First 1
+          if (!$pkg) { throw 'MSIX missing' }
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($pkg.FullName)
+          try {
+            if (!$zip.GetEntry('CrowCss.dll')) { throw 'CrowCss.dll missing from package root' }
+            $manifest = $zip.GetEntry('AppxManifest.xml')
+            $reader = [System.IO.StreamReader]::new($manifest.Open())
+            try { $xml = [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
+            $xml.Package.Dependencies.PackageDependency | ForEach-Object {
+              Write-Host "Required framework: $($_.Name) $($_.MinVersion)"
+            }
+          } finally { $zip.Dispose() }
+          $dest = 'output/Install-Dependencies-x64'
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          $dep = Join-Path $pkg.DirectoryName 'Dependencies/x64'
+          foreach ($name in @('Microsoft.NET.CoreRuntime.2.2.appx','Microsoft.VCLibs.x64.14.00.appx')) {
+            $file = Join-Path $dep $name
+            if (!(Test-Path $file)) { throw "Missing dependency $name" }
+            Copy-Item $file $dest
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: CrowRipper-Xbox-x64
