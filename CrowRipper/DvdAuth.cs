@@ -56,9 +56,6 @@ namespace CrowRipper {
     stage="Send host key 2";
     var answer=KeyPayload(key2); secrets.Add(answer);
     await CommandAsync(KeyCommand(0xa3,3,agid,answer.Length),answer.Length,answer);
-    stage="Check authentication status";
-    var asf=await CommandAsync(KeyCommand(0xa4,5,agid,8),8);
-    if((asf[7]&1)==0) throw new Exception("Drive did not report authentication success.");
     stage="Read and verify disc key";
     var busChallenge=new byte[10]; secrets.Add(busChallenge);
     Array.Copy(key1,0,busChallenge,0,5); Array.Copy(key2,0,busChallenge,5,5);
@@ -67,6 +64,9 @@ namespace CrowRipper {
     var discCommand=new byte[12]; discCommand[0]=0xad; discCommand[7]=2;
     discCommand[8]=0x08; discCommand[9]=0x04; discCommand[10]=(byte)(agid<<6);
     var discResponse=await CommandAsync(discCommand,2052); secrets.Add(discResponse);
+    stage="Check authentication status after disc-key read";
+    var asf=await CommandAsync(KeyCommand(0xa4,5,0,8),8);
+    if((asf[7]&1)==0) throw new Exception("Drive reported ASF=0 after disc-key read.");
     var encryptedDisc=new byte[2048]; secrets.Add(encryptedDisc);
     for(int i=0;i<encryptedDisc.Length;i++) encryptedDisc[i]=(byte)(discResponse[4+i]^busKey[4-(i%5)]);
     var discKey=new byte[5]; secrets.Add(discKey);
