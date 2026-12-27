@@ -3,7 +3,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $work = Join-Path $env:RUNNER_TEMP 'crowcss-build'
 New-Item -ItemType Directory -Force $work | Out-Null
 Copy-Item (Join-Path $root 'libdvdcss-upstream/src') (Join-Path $work 'src') -Recurse -Force
-Set-Content -Encoding ascii (Join-Path $work 'config.h') '#define _CRT_SECURE_NO_WARNINGS 1'
+Set-Content -Encoding ascii (Join-Path $work 'config.h') "#define _CRT_SECURE_NO_WARNINGS 1`n#define PATH_MAX 4096"
 Set-Content -Encoding ascii (Join-Path $work 'src/dvdcss/version.h') '#define DVDCSS_VERSION_STRING "1.3.0"'
 Copy-Item (Join-Path $root 'libdvdcss-upstream/COPYING') (Join-Path $PSScriptRoot 'COPYING.libdvdcss') -Force
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
