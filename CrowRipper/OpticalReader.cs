@@ -37,14 +37,26 @@ namespace CrowRipper {
    var input = CryptographicBuffer.CreateFromByteArray(b);
    var output = CryptographicBuffer.CreateFromByteArray(new byte[b.Length]);
    uint returned = await device.SendIOControlAsync(control, input, output);
-   if (returned < Data + size) throw new IOException("The drive returned a short SCSI response.");
    CryptographicBuffer.CopyToByteArray(output, out byte[] result);
-   if (result.Length < Data) throw new IOException("The drive returned a short SCSI response.");
-   if (result[2] != 0) throw new IOException("Drive reported SCSI status " + result[2] +
-    ". The disc may be absent, unreadable or protected.");
+   int available = (int)Math.Min((long)returned, result.Length);
+   string status = available >= 3 ? result[2].ToString("X2") : "--";
+   string sense = "--";
+   if (available >= Header + 4) {
+    int response = result[Header] & 0x7f;
+    if ((response == 0x70 || response == 0x71) && available >= Header + 14)
+     sense = (result[Header+2] & 15).ToString("X2") + "/" +
+      result[Header+12].ToString("X2") + "/" + result[Header+13].ToString("X2");
+    else if (response == 0x72 || response == 0x73)
+     sense = (result[Header+1] & 15).ToString("X2") + "/" +
+      result[Header+2].ToString("X2") + "/" + result[Header+3].ToString("X2");
+   }
+   string detail = " CDB=" + cdb[0].ToString("X2") + " bytes=" + returned +
+    "/" + (Data + size) + " status=" + status + " sense=" + sense;
+   if (available < Header) throw new IOException("Short SCSI header." + detail);
+   if (result[2] != 0) throw new IOException("SCSI command rejected." + detail);
    uint actual = BitConverter.ToUInt32(result,12);
-   if (actual != size || result.Length < Data + size)
-    throw new IOException("The drive returned an incomplete data block.");
+   if (available < Data + size || actual != size)
+    throw new IOException("Incomplete SCSI response, transfer=" + actual + "." + detail);
    var payload = new byte[size]; Array.Copy(result,Data,payload,0,size); return payload;
   }
   public async Task<long> GetSectorCountAsync() {
