@@ -154,7 +154,8 @@ namespace CrowRipper {
     }
     Status.Text = "Opening optical drive…";
     using (var reader = await OpticalReader.OpenAsync(drive)) {
-     await reader.CheckDvdProtectionAsync();
+     Status.Text = "Preparing disc access…";
+     await reader.PrepareBackupAsync();
      long sectors = await reader.GetSectorCountAsync();
      cancellation.Token.ThrowIfCancellationRequested();
      partial = await folder.CreateFileAsync(Guid.NewGuid().ToString("N") + ".partial.iso", CreationCollisionOption.FailIfExists);
@@ -164,7 +165,7 @@ namespace CrowRipper {
       while (lba < sectors) {
        cancellation.Token.ThrowIfCancellationRequested();
        ushort count = (ushort)Math.Min(32, sectors-lba);
-       var bytes = await reader.ReadAsync(checked((uint)lba),count);
+       var bytes = await reader.ReadBackupAsync(checked((uint)lba),count);
        await stream.WriteAsync(bytes,0,bytes.Length,cancellation.Token);
        lba += count;
        double rate = lba * 2048.0 / Math.Max(clock.Elapsed.TotalSeconds,0.01) / 1048576;
