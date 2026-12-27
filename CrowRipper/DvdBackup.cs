@@ -179,13 +179,24 @@ namespace CrowRipper {
    int p=index*2048;
    return b[p]==0 && b[p+1]==0 && b[p+2]==1 && b[p+3]==0xba && (b[p+0x14]&0x30)!=0;
   }
+  VobExtent FindVob(ulong pos) {
+   int lo=0, hi=vobs.Count-1;
+   while(lo<=hi) {
+    int mid=lo+(hi-lo)/2;
+    var v=vobs[mid];
+    if(pos<v.Start) hi=mid-1;
+    else if(pos>=v.End) lo=mid+1;
+    else return v;
+   }
+   return null;
+  }
   public async Task<byte[]> ReadBackupAsync(uint lba,ushort count) {
-   var data=await ReadAsync(lba,count);
+   var data=await ReadAsync(lba,count).ConfigureAwait(false);
    if(movieDiscKey==null) return data;
    int i=0;
    while(i<count) {
     ulong pos=(ulong)lba+(uint)i;
-    var extent=vobs.Find(v=>pos>=v.Start && pos<v.End);
+    var extent=FindVob(pos);
     if(extent==null) {
      if(ScrambledPack(data,i)) throw new IOException("Scrambled pack outside known VOB extents at sector " + pos + ".");
      i++; continue;
@@ -196,7 +207,7 @@ namespace CrowRipper {
     if(scrambled) {
      if(extent.Key==null) {
       int first=0; while(first<run && !ScrambledPack(data,i+first)) first++;
-      extent.Key=await ReadTitleKeyAsync(checked((uint)(pos+(uint)first)));
+      extent.Key=await ReadTitleKeyAsync(checked((uint)(pos+(uint)first))).ConfigureAwait(false);
      }
      if(CssNative.CrowUnscrambleBlocks(extent.Key,data,i,run)<0)
       throw new IOException("CSS sector decoding failed at sector " + pos + ".");
