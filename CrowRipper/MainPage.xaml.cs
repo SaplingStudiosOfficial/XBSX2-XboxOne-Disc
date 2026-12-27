@@ -65,11 +65,14 @@ namespace CrowRipper {
    return string.Equals(a.Name,b.Name,StringComparison.OrdinalIgnoreCase);
   }
   async void ModeChanged(object sender, SelectionChangedEventArgs e) {
-   if (ready && cancellation == null) await RefreshAsync();
+   if (ready && cancellation == null) {
+    SubtitleBox.Visibility = ModeBox.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+    await RefreshAsync();
+   }
   }
   async void RefreshClick(object sender, RoutedEventArgs e) { await RefreshAsync(); }
   void SetBusy(bool busy) {
-   ModeBox.IsEnabled = Drives.IsEnabled = Destinations.IsEnabled = ImageName.IsEnabled = !busy;
+   ModeBox.IsEnabled = Drives.IsEnabled = Destinations.IsEnabled = ImageName.IsEnabled = SubtitleBox.IsEnabled = !busy;
    RefreshButton.IsEnabled = StartButton.IsEnabled = DiagnosticButton.IsEnabled = AuthButton.IsEnabled = !busy; CancelButton.IsEnabled = busy;
   }
   async void AuthClick(object sender, RoutedEventArgs e) {
@@ -124,6 +127,7 @@ namespace CrowRipper {
    var folder = Destinations.SelectedItem as StorageFolder;
    var video = Drives.SelectedItem as VideoSource;
    bool videoMode = ModeBox.SelectedIndex == 1;
+   bool movieMode = ModeBox.SelectedIndex == 2;
    if (folder == null || (videoMode ? video == null : drive == null)) {
     Status.Text = "Select a source and destination first."; return;
    }
@@ -131,7 +135,7 @@ namespace CrowRipper {
     Status.Text = "Choose a different destination from the source volume."; return;
    }
    string name = (ImageName.Text ?? "").Trim();
-   if (name.EndsWith(".iso", StringComparison.OrdinalIgnoreCase)) name = name.Substring(0,name.Length-4);
+   if (name.EndsWith(".iso", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".mpg", StringComparison.OrdinalIgnoreCase)) name = name.Substring(0,name.Length-4);
    if (string.IsNullOrWhiteSpace(name) || name == "." || name == ".." ||
        name.IndexOfAny(new char[]{'/', '\\', ':', '*', '?', '"', '<', '>', '|'}) >= 0 ||
        name.EndsWith(".") || name.EndsWith(" ")) { Status.Text = "Enter a valid image name."; return; }
@@ -156,6 +160,31 @@ namespace CrowRipper {
     using (var reader = await OpticalReader.OpenAsync(drive)) {
      Status.Text = "Preparing disc access…";
      await reader.PrepareBackupAsync();
+     if (movieMode) {
+      Status.Text = "Selecting the longest supported DVD title…";
+      var plan = await reader.PrepareMovieAsync(SubtitleBox.IsChecked == true);
+      cancellation.Token.ThrowIfCancellationRequested();
+      partial = await folder.CreateFileAsync(Guid.NewGuid().ToString("N") + ".partial.mpg", CreationCollisionOption.FailIfExists);
+      var timer = Stopwatch.StartNew();
+      using (var stream = await partial.OpenStreamForWriteAsync()) {
+       while (true) {
+        cancellation.Token.ThrowIfCancellationRequested();
+        var chunk = await reader.ReadMovieChunkAsync(plan);
+        if (chunk == null) break;
+        await stream.WriteAsync(chunk,0,chunk.Length,cancellation.Token);
+        Progress.Value = 100.0 * plan.ProcessedSectors / plan.TotalSectors;
+        Status.Text = string.Format("{0:F1}%  •  {1}", Progress.Value, plan.Description);
+       }
+       var endCode = new byte[]{0,0,1,0xb9};
+       await stream.WriteAsync(endCode,0,endCode.Length,cancellation.Token);
+       await stream.FlushAsync(cancellation.Token);
+      }
+      cancellation.Token.ThrowIfCancellationRequested();
+      await partial.RenameAsync(name + ".mpg", NameCollisionOption.GenerateUniqueName);
+      Status.Text = "Movie export complete: " + partial.Name + ". Check playback and subtitles in your player.";
+      partial = null; Progress.Value = 100;
+      return;
+     }
      long sectors = await reader.GetSectorCountAsync();
      cancellation.Token.ThrowIfCancellationRequested();
      partial = await folder.CreateFileAsync(Guid.NewGuid().ToString("N") + ".partial.iso", CreationCollisionOption.FailIfExists);
